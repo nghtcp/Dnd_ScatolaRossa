@@ -18,6 +18,12 @@ import zlib
 import hashlib
 from datetime import datetime
 
+try:
+    import ai_providers
+except ImportError:  # avvio da un'altra directory
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import ai_providers
+
 DB_FILE = "dnd_becmi.db"
 ADVENTURES_FILE = "avventure_dnd.json"
 MODULI_DIR = "moduli_pdf"
@@ -43,6 +49,9 @@ DEFAULT_LAN_PORT = 5555
 CHIAVE_API_PREDEFINITA = ""
 KEY_FILE = ".gemini_api_key"
 API_KEY_ATTIVA = ""
+# Configurazione sorgente AI (provider/modello/base_url/chiavi per provider).
+# Default: Gemini, identico al comportamento storico. Vedi ai_providers.py.
+CONFIG_AI = ai_providers.config_vuota()
 
 VERDE = "\033[92m"
 GIALLO = "\033[93m"
@@ -103,30 +112,126 @@ def maschera_chiave(chiave: str) -> str:
     return f"{VERDE}{ch[:4]}...{ch[-4:]}{RESET}"
 
 
-def richiedi_api_key_interattiva(forza_richiesta=False) -> str:
-    if not forza_richiesta:
-        chiave = os.environ.get("GEMINI_API_KEY", "").strip()
-        if not chiave:
-            chiave = carica_api_key_salvata()
+def provider_attivo() -> str:
+    return ai_providers.normalizza_provider(CONFIG_AI.get("provider", "gemini")) or "gemini"
+
+
+def info_provider_attivo() -> dict:
+    return ai_providers.info_provider(provider_attivo())
+
+
+def chiave_provider(provider=None) -> str:
+    """Chiave del provider: config del menu [Z] > ambiente > legacy `.gemini_api_key`.
+
+    La chiave impostata dal menu dentro l'applicativo e' autorevole:
+    una variabile d'ambiente rimasta impostata non la scavalla.
+    """
+    provider = ai_providers.normalizza_provider(provider or provider_attivo()) or provider_attivo()
+    chiave = (CONFIG_AI.get("api_keys") or {}).get(provider, "")
+    if chiave:
+        return chiave
+    chiave = ai_providers.chiave_da_env(provider)
+    if chiave:
+        return chiave
+    if provider == "gemini":
+        return carica_api_key_salvata()
+    return ""
+
+
+def sincronizza_stato_ai():
+    """Allinea le globali storiche MODELLO/API_KEY_ATTIVA a CONFIG_AI."""
+    global MODELLO, API_KEY_ATTIVA
+    provider = provider_attivo()
+    CONFIG_AI["provider"] = provider
+    modello = (CONFIG_AI.get("model") or "").strip() or ai_providers.modello_default(provider)
+    CONFIG_AI["model"] = modello
+    MODELLO = modello
+    API_KEY_ATTIVA = chiave_provider(provider)
+    CONFIG_AI["api_key_attiva"] = API_KEY_ATTIVA
+    CONFIG_AI.setdefault("api_keys", {})
+    if API_KEY_ATTIVA:
+        CONFIG_AI["api_keys"][provider] = API_KEY_ATTIVA
+    return CONFIG_AI
+
+
+def salva_stato_ai() -> bool:
+    return ai_providers.salva_config(CONFIG_AI)
+
+
+def imposta_provider_ai(provider, salva=True) -> bool:
+    provider = ai_providers.normalizza_provider(provider)
+    if not provider:
+        return False
+    CONFIG_AI["provider"] = provider
+    if provider != "custom" and CONFIG_AI.get("model") not in ai_providers.modelli_provider(provider):
+        CONFIG_AI["model"] = ai_providers.modello_default(provider)
+    sincronizza_stato_ai()
+    if salva:
+        salva_stato_ai()
+    return True
+
+
+def imposta_chiave_provider(chiave, provider=None, salva=True):
+    provider = ai_providers.normalizza_provider(provider or provider_attivo()) or provider_attivo()
+    chiave = (chiave or "").strip()
+    CONFIG_AI.setdefault("api_keys", {})
+    if chiave:
+        CONFIG_AI["api_keys"][provider] = chiave
+    else:
+        CONFIG_AI["api_keys"].pop(provider, None)
+    if provider == "gemini":
+        # Mantiene in sincronia il file legacy usato da [K] e dalle vecchie versioni.
         if chiave:
+            salva_api_key(chiave)
+        else:
+            elimina_api_key_salvata()
+    if provider == provider_attivo():
+        sincronizza_stato_ai()
+    if salva:
+        salva_stato_ai()
+    return chiave
+
+
+def rimuovi_chiave_provider(provider=None):
+    provider = ai_providers.normalizza_provider(provider or provider_attivo()) or provider_attivo()
+    imposta_chiave_provider("", provider)
+
+
+def richiedi_api_key_interattiva(forza_richiesta=False) -> str:
+    """Restituisce (o chiede) la chiave API del provider attivo.
+
+    Per i provider custom a chiave opzionale (es. Ollama in locale) un
+    Invio a vuoto chiude la richiesta senza chiave.
+    """
+    provider = provider_attivo()
+    info = ai_providers.info_provider(provider)
+    if not forza_richiesta:
+        chiave = chiave_provider(provider)
+        if chiave or not info["richiede_chiave"]:
+            sincronizza_stato_ai()
             return chiave
 
     os.system("clear" if os.name == "posix" else "cls")
     print(LOGO_INTRO)
     print(f"{CIANO}{GRASSETTO}================================================================================================{RESET}")
-    print(f"{GIALLO}{GRASSETTO}🔑 AUTENTICAZIONE GOOGLE GEMINI AI - D&D BECMI FORK{RESET}")
+    print(f"{GIALLO}{GRASSETTO}AUTENTICAZIONE {info['label'].upper()} AI - D&D BECMI FORK{RESET}")
     print(f"{CIANO}{GRASSETTO}================================================================================================{RESET}\n")
-    print("Questo fork richiede l'inserimento di una chiave API Google Gemini per animare il Dungeon Master AI.")
-    print(f"Puoi ottenerne una gratuitamente in pochi secondi su: {VERDE}https://aistudio.google.com/app/apikey{RESET}\n")
+    print(f"Provider attivo: {VERDE}{GRASSETTO}{info['label']}{RESET} | Modello: {(CONFIG_AI.get('model') or '').strip() or ai_providers.modello_default(provider)}")
+    print("Questo fork usa la chiave API del provider selezionato per animare il Dungeon Master AI.")
+    if info.get("key_url"):
+        print(f"Puoi ottenere una chiave su: {VERDE}{info['key_url']}{RESET}")
+    if provider == "custom":
+        print(f"{DIM}Per server locali (Ollama/LM Studio) puoi lasciare la chiave vuota: premi Invio.{RESET}")
+    print(f"{DIM}In alternativa: variabile d'ambiente {', '.join(info['env_keys'])} oppure menu [Z] dal Menu Principale.{RESET}\n")
 
-    chiave_esistente = carica_api_key_salvata() or os.environ.get("GEMINI_API_KEY", "").strip()
+    chiave_esistente = chiave_provider(provider)
     if chiave_esistente:
         print(f"Chiave attualmente memorizzata: {maschera_chiave(chiave_esistente)}")
         print(f"{DIM}(Premi Invio per confermare la chiave memorizzata, oppure inseriscine una nuova){RESET}\n")
 
     while True:
         try:
-            inp = input(f"{VERDE}{GRASSETTO}Inserisci la tua Gemini API Key (o 'q' per uscire) > {RESET}").strip()
+            inp = input(f"{VERDE}{GRASSETTO}Inserisci la tua {info['label']} API Key (o 'q' per uscire) > {RESET}").strip()
         except (KeyboardInterrupt, EOFError):
             print()
             return ""
@@ -137,21 +242,28 @@ def richiedi_api_key_interattiva(forza_richiesta=False) -> str:
         if not inp and chiave_esistente:
             return chiave_esistente
 
+        if not inp and not info["richiede_chiave"]:
+            print(f"{GIALLO}Nessuna chiave: continuero' senza autenticazione verso {info['label']}.{RESET}")
+            time.sleep(1)
+            return ""
+
         if inp:
-            if len(inp) < 15:
+            if provider != "custom" and len(inp) < 15:
                 print(f"{ROSSO}⚠️ La chiave inserita sembra troppo corta o non valida. Riprova o premi 'q' per uscire.{RESET}")
                 continue
 
-            salva = input(f"\n{CIANO}Vuoi salvare la chiave in locale ({KEY_FILE}) per i prossimi avvii? (s/n) [s] > {RESET}").strip().lower()
+            salva = input(f"\n{CIANO}Vuoi salvare la chiave in locale ({ai_providers.CONFIG_FILE}) per i prossimi avvii? (s/n) [s] > {RESET}").strip().lower()
             if salva not in ["n", "no"]:
-                if salva_api_key(inp):
-                    print(f"{VERDE}✓ Chiave salvata in {KEY_FILE} con permessi protetti (0600).{RESET}")
-                else:
-                    print(f"{GIALLO}Impossibile scrivere il file {KEY_FILE}. La chiave sarà attiva per questa sessione.{RESET}")
+                imposta_chiave_provider(inp, provider, salva=True)
+                print(f"{VERDE}✓ Chiave salvata in {ai_providers.CONFIG_FILE} con permessi protetti (0600).{RESET}")
+                if provider == "gemini":
+                    print(f"{DIM}Sincronizzata anche in {KEY_FILE} per compatibilita'.{RESET}")
             else:
+                imposta_chiave_provider(inp, provider, salva=False)
                 print(f"{GIALLO}La chiave sarà memorizzata solo per questa sessione in RAM.{RESET}")
             time.sleep(1)
             return inp
+
 
 # ==============================================================================
 # MOTORE PROGRESSIONE COMPLETA BECMI (BASIC, EXPERT, COMPANION, MASTER, IMMORTAL)
@@ -920,7 +1032,8 @@ HELP_TESTO = f"""{CIANO}{GRASSETTO}=== GUIDA AI COMANDI - D&D SCATOLA ROSSA (v9.
 
 {GIALLO}Database SQLite, Navigazione e Uscita:{RESET}
   {VERDE}/esporta{RESET} (o /esporta pdf) Esporta cronaca Markdown, mappa tattica o scheda in PDF A4.
-  {VERDE}/modello{RESET} (o /ai)         Mostra o imposta il modello Gemini attivo e la catena di fallback.
+  {VERDE}/modello{RESET} (o /ai)         Mostra o imposta il modello AI del provider attivo.
+  {VERDE}/provider{RESET} <nome>       Mostra o cambia sorgente AI (gemini, openai, deepseek, claude, custom). Menu [Z].
   {VERDE}/sql{RESET} (o /db)             Mostra stato e statistiche del database SQLite ({DB_FILE}).
   {VERDE}/storico{RESET}                 Mostra gli ultimi 3 turni dell'avventura corrente.
   {VERDE}/riassunto{RESET}               Comprime la memoria per mantenere veloce l'IA nelle partite lunghe.
@@ -1702,11 +1815,19 @@ def normalizza_storia_gemini(raw_contents):
     return puliti
 
 
-def chiama_gemini(storia, api_key, system_prompt, pdf_path=None, desc_attesa="sta valutando la scena e tirando i dadi"):
+def chiama_ai(storia, api_key, system_prompt, pdf_path=None, desc_attesa="sta valutando la scena e tirando i dadi"):
+    """Chiama il provider AI attivo (Gemini/OpenAI/DeepSeek/Claude/custom).
+
+    La firma e la finestra contestuale restano quelle storiche di
+    ``chiama_gemini``; cambiano URL/payload/parsing gestiti da
+    ``ai_providers``. I PDF di modulo: inline per Gemini, blocco
+    ``document`` per Claude, testo estratto (pdftotext) per gli
+    endpoint OpenAI-compatibili.
+    """
     global MODELLO
     contents_invio = normalizza_storia_gemini(storia)
 
-    # Finestra contestuale intelligente per mantenere le chiamate ultra-rapide (1-3s) ed evitare timeout su storie lunghe:
+    # Finestra contestuale intelligente (invariata): evita timeout su storie lunghe.
     if len(contents_invio) > 14:
         primo = contents_invio[0]
         idx_start = -12
@@ -1719,107 +1840,44 @@ def chiama_gemini(storia, api_key, system_prompt, pdf_path=None, desc_attesa="st
         }
         contents_invio = normalizza_storia_gemini([primo, ponte_dm] + recenti)
 
-    if pdf_path and os.path.exists(pdf_path) and contents_invio:
-        if os.path.getsize(pdf_path) <= 18 * 1024 * 1024:
+    cfg = dict(CONFIG_AI)
+    cfg["provider"] = provider_attivo()
+    cfg["model"] = MODELLO
+    # La chiave attiva corrente (sincronizzata dai menu [Z]/[K] e da
+    # /provider) vince sullo snapshot passato dai call-site storici:
+    # dopo un cambio provider in sessione la chiave vecchia sarebbe
+    # quella del provider precedente e l'autenticazione fallirebbe.
+    cfg["api_key_attiva"] = API_KEY_ATTIVA or (api_key or "").strip() or chiave_provider(cfg["provider"])
+    cfg.setdefault("api_keys", dict(CONFIG_AI.get("api_keys") or {}))
+    if cfg["api_key_attiva"]:
+        cfg["api_keys"][cfg["provider"]] = cfg["api_key_attiva"]
+
+    pdf_b64 = None
+    pdf_testo = ""
+    if pdf_path and os.path.exists(pdf_path):
+        kind = info_provider_attivo()["kind"]
+        if kind in ("gemini", "anthropic") and os.path.getsize(pdf_path) <= 18 * 1024 * 1024:
             with open(pdf_path, "rb") as f:
-                b64 = base64.b64encode(f.read()).decode("ascii")
-            contents_invio[0]["parts"].insert(0, {
-                "inlineData": {
-                    "mimeType": "application/pdf",
-                    "data": b64
-                }
-            })
+                pdf_b64 = base64.b64encode(f.read()).decode("ascii")
+        elif kind == "openai":
+            pdf_testo = estrai_testo_pdf(pdf_path)
 
-    payload = {
-        "systemInstruction": {"parts": [{"text": system_prompt}]},
-        "contents": contents_invio,
-        "generationConfig": {
-            "maxOutputTokens": 8192,
-            "temperature": 0.85
-        }
-    }
-    payload_str = json.dumps(payload)
-
-    ultimo_errore = "Nessun modello disponibile."
-    modelli_da_provare = [MODELLO] + [m for m in MODELLI_FALLBACK if m != MODELLO]
+    def _on_modello(nuovo_modello):
+        global MODELLO
+        MODELLO = nuovo_modello
+        CONFIG_AI["model"] = nuovo_modello
+        print(f"\n{GIALLO}⚠️ Cambio modello automatico: {GRASSETTO}{nuovo_modello}{RESET}")
 
     with IndicatoreAttesaDM(desc_attesa):
-        for idx, mod in enumerate(modelli_da_provare):
-            url_completo = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent"
-            for tentativo in range(2):
-                timeout_sec = "18" if tentativo == 0 else "22"
-                comando_curl = [
-                    "curl", "-s", "--max-time", timeout_sec, "-X", "POST",
-                    url_completo,
-                    "-H", "Content-Type: application/json",
-                    "-H", "x-goog-api-key: " + api_key.strip(),
-                    "-d", payload_str
-                ]
+        return ai_providers.chiama_provider(
+            cfg, contents_invio, system_prompt,
+            pdf_b64=pdf_b64, pdf_testo=pdf_testo, on_modello=_on_modello,
+        )
 
-                processo = subprocess.run(comando_curl, capture_output=True, text=True)
-                risposta_grezza = processo.stdout.strip()
 
-                if not risposta_grezza:
-                    err_det = processo.stderr.strip() if processo.stderr else f"Exit code {processo.returncode}"
-                    ultimo_errore = f"Timeout o risposta vuota dal server ({mod}) [{err_det}]."
-                    if tentativo == 0:
-                        time.sleep(0.8)
-                        continue
-                    else:
-                        # Al secondo tentativo fallito, passa immediatamente al modello successivo
-                        if idx < len(modelli_da_provare) - 1:
-                            prossimo = modelli_da_provare[idx + 1]
-                            MODELLO = prossimo
-                            break
-                        continue
-
-                try:
-                    risultato = json.loads(risposta_grezza)
-                except Exception:
-                    ultimo_errore = f"Risposta non valida dal server ({mod})."
-                    break
-
-                if "error" in risultato:
-                    err_msg = risultato["error"].get("message", str(risultato["error"]))
-                    err_code = risultato["error"].get("code", 0)
-                    ultimo_errore = f"{mod}: {err_msg}"
-                    err_lower = err_msg.lower()
-
-                    # Se la quota giornaliera è esaurita (429 per day limit), passa subito al prossimo modello
-                    if "per day limit" in err_lower or "quota exceeded" in err_lower or "resource_exhausted" in err_lower:
-                        if idx < len(modelli_da_provare) - 1:
-                            prossimo = modelli_da_provare[idx + 1]
-                            print(f"\n{GIALLO}⚠️ Quota esaurita su {mod}. Passaggio automatico al modello di riserva {prossimo}...{RESET}")
-                            MODELLO = prossimo
-                            break
-                        else:
-                            raise Exception(f"Quota giornaliera esaurita su tutti i modelli disponibili. Dettaglio: {err_msg}")
-
-                    # Riprova breve solo al primo tentativo se transiente (503 / spike)
-                    is_transient = err_code == 503 or any(k in err_lower for k in ["high demand", "overloaded", "spikes in demand"])
-                    if is_transient and tentativo == 0:
-                        time.sleep(1.5)
-                        continue
-
-                    # Se il modello non è disponibile o fallisce, passa automaticamente al prossimo modello nella catena
-                    if idx < len(modelli_da_provare) - 1:
-                        prossimo = modelli_da_provare[idx + 1]
-                        MODELLO = prossimo
-                        break
-                    else:
-                        raise Exception(err_msg)
-
-                if mod != MODELLO:
-                    MODELLO = mod
-                cand = risultato["candidates"][0]
-                finish_reason = cand.get("finishReason", "")
-                parts = cand.get("content", {}).get("parts", [])
-                testo_completo = "".join(p.get("text", "") for p in parts if "text" in p)
-                if finish_reason == "MAX_TOKENS":
-                    testo_completo += "\n\n[Nota: risposta troncata per limite token del modello]"
-                return testo_completo
-
-    raise Exception(ultimo_errore)
+def chiama_gemini(storia, api_key, system_prompt, pdf_path=None, desc_attesa="sta valutando la scena e tirando i dadi"):
+    """Alias storico: tutti i call-site esistenti passano da qui."""
+    return chiama_ai(storia, api_key, system_prompt, pdf_path=pdf_path, desc_attesa=desc_attesa)
 
 
 def tasto_premuto():
@@ -2037,7 +2095,7 @@ def crea_nuova_avventura(db: DnDDatabase, avventure: dict, personaggi: dict):
                 print(f"{VERDE}Testo estratto con successo ({len(modulo_testo)} caratteri).{RESET}")
             elif b64_pdf:
                 modulo_pdf = os.path.abspath(percorso_scelto)
-                print(f"{VERDE}PDF scansionato collegato direttamente alle API Gemini.{RESET}")
+                print(f"{VERDE}PDF scansionato collegato direttamente al provider AI attivo ({provider_attivo()}).{RESET}")
             titolo_default = os.path.splitext(os.path.basename(percorso_scelto))[0].replace("_", " ").replace("-", " ")
             titolo = input(f"{VERDE}Titolo avventura (Invio = '{titolo_default}', 0 = Menu) > {RESET}").strip()
             if titolo == "0":
@@ -2097,6 +2155,121 @@ def crea_nuova_avventura(db: DnDDatabase, avventure: dict, personaggi: dict):
     return nuova_adv
 
 
+def _scegli_provider_ai() -> bool:
+    print(f"\n{CIANO}{GRASSETTO}=== SORGENTE AI (PROVIDER) ==={RESET}")
+    nomi = list(ai_providers.PROVIDERS.keys())
+    for i, nome in enumerate(nomi, 1):
+        info = ai_providers.PROVIDERS[nome]
+        attivo = f" {VERDE}(ATTIVO){RESET}" if nome == provider_attivo() else ""
+        modelli = ", ".join(info["models"][:3]) or "modello libero (configurabile)"
+        print(f"  {VERDE}[{i}]{RESET} {info['label']} ({nome}) - {modelli}{attivo}")
+    scelta = input(f"\n{VERDE}Scegli provider [1-{len(nomi)}] (o scrivi il nome/alias) > {RESET}").strip().lower()
+    nome = ""
+    if scelta.isdigit() and 1 <= int(scelta) <= len(nomi):
+        nome = nomi[int(scelta) - 1]
+    else:
+        nome = ai_providers.normalizza_provider(scelta)
+    if not nome:
+        print(f"{GIALLO}Provider non valido: {scelta}{RESET}")
+        time.sleep(1)
+        return False
+    ok = imposta_provider_ai(nome)
+    info = ai_providers.info_provider(nome)
+    print(f"{VERDE}Provider AI impostato su: {GRASSETTO}{info['label']}{RESET} (modello: {MODELLO}, chiave: {maschera_chiave(API_KEY_ATTIVA)})")
+    time.sleep(1)
+    return ok
+
+
+def _scegli_modello_ai():
+    provider = provider_attivo()
+    info = ai_providers.info_provider(provider)
+    print(f"\n{CIANO}{GRASSETTO}=== SELEZIONE MODELLO {info['label'].upper()} ==={RESET}")
+    modelli = ai_providers.modelli_provider(provider)
+    for i, m in enumerate(modelli, 1):
+        attivo = f" {VERDE}(ATTIVO){RESET}" if m == MODELLO else ""
+        print(f"  [{i}] {m}{attivo}")
+    print(f"  {VERDE}[{len(modelli) + 1}]{RESET} Modello personalizzato (nome libero)...")
+    scelta_m = input(f"\n{VERDE}Scegli modello [1-{len(modelli) + 1}] o premi Invio per lasciare invariato: {RESET}").strip()
+    nuovo = ""
+    if scelta_m.isdigit():
+        n = int(scelta_m)
+        if 1 <= n <= len(modelli):
+            nuovo = modelli[n - 1]
+        elif n == len(modelli) + 1:
+            nuovo = input(f"{CIANO}Nome del modello: {RESET}").strip()
+    elif scelta_m:
+        nuovo = scelta_m
+    if nuovo:
+        CONFIG_AI["model"] = nuovo
+        sincronizza_stato_ai()
+        salva_stato_ai()
+        print(f"{VERDE}Modello AI impostato su: {GRASSETTO}{MODELLO}{RESET}")
+        time.sleep(1)
+
+
+def _scegli_base_url_ai():
+    provider = provider_attivo()
+    info = ai_providers.info_provider(provider)
+    effettiva = ai_providers.normalizza_base_url(CONFIG_AI.get("base_url", ""), provider)
+    print(f"\n{CIANO}{GRASSETTO}=== BASE URL {info['label'].upper()} ==={RESET}")
+    print(f"Attuale: {VERDE}{effettiva or '(non impostata)'}{RESET}")
+    print(f"Default del provider: {info['base_url'] or '(nessuno: obbligatoria per i custom)'}")
+    print(f"{DIM}Esempi: http://localhost:11434/v1 (Ollama), https://openrouter.ai/api/v1, https://api.groq.com/openai/v1{RESET}")
+    nuovo = input(f"{VERDE}Nuova base URL (Invio = ripristina il default del provider) > {RESET}").strip()
+    if nuovo and not (nuovo.startswith("http://") or nuovo.startswith("https://")):
+        print(f"{ROSSO}⚠️ La base URL deve iniziare con http:// o https:// - nessuna modifica.{RESET}")
+        time.sleep(1.2)
+        return
+    CONFIG_AI["base_url"] = nuovo
+    salva_stato_ai()
+    print(f"{VERDE}✓ Base URL aggiornata: {ai_providers.normalizza_base_url(nuovo, provider)}{RESET}")
+    time.sleep(1)
+
+
+def menu_configura_ai():
+    """Menu [Z]: configura provider, chiave, modello e base URL della sorgente AI."""
+    while True:
+        os.system("clear" if os.name == "posix" else "cls")
+        provider = provider_attivo()
+        info = ai_providers.info_provider(provider)
+        effettiva = ai_providers.normalizza_base_url(CONFIG_AI.get("base_url", ""), provider)
+        print(f"{CIANO}{GRASSETTO}=== [Z] CONFIGURA SORGENTE AI ==={RESET}\n")
+        print(f"Provider attivo : {VERDE}{GRASSETTO}{info['label']} ({provider}){RESET}")
+        print(f"Modello attivo  : {VERDE}{GRASSETTO}{MODELLO}{RESET}")
+        print(f"Base URL        : {effettiva or '(non impostata)'}")
+        print(f"Chiave API      : {maschera_chiave(API_KEY_ATTIVA)}")
+        print(f"Configurazione  : {ai_providers.CONFIG_FILE} (permessi 0600) | Ambiente: {', '.join(info['env_keys'])}")
+        print(f"\n  {VERDE}[1]{RESET} Cambia provider (Gemini, OpenAI, DeepSeek, Claude, Custom...)")
+        print(f"  {VERDE}[2]{RESET} Inserisci / modifica la chiave API del provider attivo")
+        print(f"  {VERDE}[3]{RESET} Seleziona il modello del provider attivo")
+        print(f"  {VERDE}[4]{RESET} Imposta la base URL (custom / override)")
+        print(f"  {ROSSO}[5]{RESET} Rimuovi la chiave salvata del provider attivo")
+        print(f"  {DIM}[0]{RESET} Torna al Menu Principale\n")
+        scelta = input(f"{VERDE}Scelta > {RESET}").strip()
+        if scelta in ["0", ""]:
+            return
+        elif scelta == "1":
+            _scegli_provider_ai()
+        elif scelta == "2":
+            nuova_k = richiedi_api_key_interattiva(forza_richiesta=True)
+            if nuova_k:
+                print(f"\n{VERDE}✓ Chiave API aggiornata per {info['label']}!{RESET}")
+            sincronizza_stato_ai()
+            time.sleep(1)
+        elif scelta == "3":
+            _scegli_modello_ai()
+        elif scelta == "4":
+            _scegli_base_url_ai()
+        elif scelta == "5":
+            file_legacy = " (incluso il file legacy .gemini_api_key)" if provider == "gemini" else ""
+            rimuovi_chiave_provider()
+            print(f"\n{GIALLO}✓ Chiave rimossa per {info['label']}{file_legacy}.{RESET}")
+            time.sleep(1)
+        else:
+            print(f"{GIALLO}Scelta non valida.{RESET}")
+            time.sleep(0.8)
+
+
 def menu_principale(db: DnDDatabase, avventure: dict, personaggi: dict):
     global MODELLO, MODALITA_GIOCO, AUTODADI_ATTIVI, API_KEY_ATTIVA
     while True:
@@ -2105,7 +2278,7 @@ def menu_principale(db: DnDDatabase, avventure: dict, personaggi: dict):
         stats = db.statistiche_db()
         ip_lan = ottieni_ip_locale()
         key_str = maschera_chiave(API_KEY_ATTIVA)
-        print(f"{DIM}SQLite: {stats['file']} ({stats['size_kb']} KB | {stats['personaggi']} Eroi | {stats['avventure']} Avventure) | Modello: {MODELLO} | Key: {key_str}{DIM} | IP LAN: {ip_lan}{RESET}")
+        print(f"{DIM}SQLite: {stats['file']} ({stats['size_kb']} KB | {stats['personaggi']} Eroi | {stats['avventure']} Avventure) | Provider: {provider_attivo()} | Modello: {MODELLO} | Key: {key_str}{DIM} | IP LAN: {ip_lan}{RESET}")
         print(f"{DIM}" + "=" * 96 + f"{RESET}\n")
 
         lista_adv = list(avventure.values())
@@ -2130,15 +2303,26 @@ def menu_principale(db: DnDDatabase, avventure: dict, personaggi: dict):
         print(f"  {MAGENTA}{GRASSETTO}[H]{RESET} Ospita Partita in LAN (Server TCP su {ip_lan}:{DEFAULT_LAN_PORT})")
         print(f"  {MAGENTA}{GRASSETTO}[J]{RESET} Unisciti a Partita in LAN (Client TCP verso Host)")
         print(f"  {GIALLO}{GRASSETTO}[I]{RESET} Modalità di Gioco (Attiva: {mod_badge_menu})")
-        print(f"  {CIANO}{GRASSETTO}[M]{RESET} Seleziona Modello AI (Attivo: {MODELLO})")
-        print(f"  {GIALLO}{GRASSETTO}[K]{RESET} Gestione Chiave API Gemini (Attiva: {maschera_chiave(API_KEY_ATTIVA)})")
+        print(f"  {CIANO}{GRASSETTO}[M]{RESET} Seleziona Modello AI ({info_provider_attivo()['label']} - Attivo: {MODELLO})")
+        print(f"  {GIALLO}{GRASSETTO}[K]{RESET} Gestione Chiave API {info_provider_attivo()['label']} (Attiva: {maschera_chiave(API_KEY_ATTIVA)})")
+        print(f"  {MAGENTA}{GRASSETTO}[Z]{RESET} Configura Sorgente AI (provider, chiave, modello, base URL - Attivo: {provider_attivo()})")
         print(f"  {GIALLO}{GRASSETTO}[E]{RESET} Elimina un'avventura salvata")
         print(f"  {ROSSO}{GRASSETTO}[Q]{RESET} Chiudi ed esci dal programma\n")
+        if ai_providers.richiede_chiave(provider_attivo()) and not API_KEY_ATTIVA:
+            print(f"  {GIALLO}⚠️ Nessuna chiave API per {info_provider_attivo()['label']}: premi {MAGENTA}{GRASSETTO}[Z]{RESET}{GIALLO} per configurare la sorgente AI prima di iniziare.{RESET}")
+        elif provider_attivo() == "custom" and not ai_providers.normalizza_base_url(CONFIG_AI.get("base_url", ""), "custom"):
+            print(f"  {GIALLO}⚠️ Base URL custom non impostata: premi {MAGENTA}{GRASSETTO}[Z]{RESET}{GIALLO} (opzione 4) per configurarla.{RESET}")
 
         scelta = input(f"{VERDE}{GRASSETTO}Scelta > {RESET}").strip().lower()
         if scelta == "q":
             return None, "exit"
         elif scelta == "n":
+            # Controllo PRIMA di creare l'avventura: senza chiave/base URL
+            # si resta nel menu (con rimando a [Z]/[K]), niente avventure
+            # create e subito abbandonate.
+            if not _avvisa_e_controlla_config_ai():
+                time.sleep(1.2)
+                continue
             adv = crea_nuova_avventura(db, avventure, personaggi)
             if adv:
                 return adv, "local"
@@ -2177,6 +2361,9 @@ def menu_principale(db: DnDDatabase, avventure: dict, personaggi: dict):
             input(f"\n{DIM}Premi Invio per tornare al Menu Principale...{RESET}")
             continue
         elif scelta == "h":
+            if not _avvisa_e_controlla_config_ai():
+                time.sleep(1.2)
+                continue
             return None, "host_lan"
         elif scelta == "j":
             return None, "join_lan"
@@ -2202,36 +2389,30 @@ def menu_principale(db: DnDDatabase, avventure: dict, personaggi: dict):
             time.sleep(1)
             continue
         elif scelta == "m":
-            print(f"\n{CIANO}{GRASSETTO}=== SELEZIONE MODELLO GEMINI ==={RESET}")
-            for i, m in enumerate(MODELLI_FALLBACK, 1):
-                attivo = f" {VERDE}(ATTIVO){RESET}" if m == MODELLO else ""
-                print(f"  [{i}] {m}{attivo}")
-            scelta_m = input(f"\n{VERDE}Scegli modello [1-{len(MODELLI_FALLBACK)}] o premi Invio per lasciare invariato: {RESET}").strip()
-            if scelta_m.isdigit() and 1 <= int(scelta_m) <= len(MODELLI_FALLBACK):
-                MODELLO = MODELLI_FALLBACK[int(scelta_m) - 1]
-                print(f"{VERDE}Modello AI impostato su: {GRASSETTO}{MODELLO}{RESET}")
-                time.sleep(1)
+            _scegli_modello_ai()
             continue
         elif scelta == "k":
-            print(f"\n{CIANO}{GRASSETTO}=== GESTIONE CHIAVE API GOOGLE GEMINI ==={RESET}")
+            info_k = info_provider_attivo()
+            print(f"\n{CIANO}{GRASSETTO}=== GESTIONE CHIAVE API {info_k['label'].upper()} ==={RESET}")
             print(f"Chiave attualmente attiva: {maschera_chiave(API_KEY_ATTIVA)}")
-            print(f"File memorizzazione su disco: {KEY_FILE} ({'PRESENTE' if os.path.exists(KEY_FILE) else 'NON PRESENTE'})")
+            print(f"File memorizzazione su disco: {ai_providers.CONFIG_FILE} ({'PRESENTE' if os.path.exists(ai_providers.CONFIG_FILE) else 'NON PRESENTE'})" + (f" | Legacy: {KEY_FILE} ({'PRESENTE' if os.path.exists(KEY_FILE) else 'NON PRESENTE'})" if provider_attivo() == "gemini" else ""))
             print(f"\n  {VERDE}[1]{RESET} Inserisci / Modifica Chiave API")
-            print(f"  {ROSSO}[2]{RESET} Rimuovi chiave salvata da disco ({KEY_FILE})")
+            print(f"  {ROSSO}[2]{RESET} Rimuovi chiave salvata del provider attivo")
             print(f"  {DIM}[0]{RESET} Torna al Menu Principale")
             sk = input(f"\n{VERDE}Scelta > {RESET}").strip()
             if sk == "1":
                 nuova_k = richiedi_api_key_interattiva(forza_richiesta=True)
+                sincronizza_stato_ai()
                 if nuova_k:
-                    API_KEY_ATTIVA = nuova_k
                     print(f"\n{VERDE}✓ Chiave API aggiornata con successo!{RESET}")
                     time.sleep(1)
             elif sk == "2":
-                if elimina_api_key_salvata():
-                    print(f"\n{GIALLO}✓ File {KEY_FILE} rimosso con successo.{RESET}")
-                else:
-                    print(f"\n{GIALLO}Nessun file {KEY_FILE} da rimuovere.{RESET}")
+                rimuovi_chiave_provider()
+                print(f"\n{GIALLO}✓ Chiave rimossa per {info_k['label']}.{RESET}")
                 time.sleep(1)
+            continue
+        elif scelta == "z":
+            menu_configura_ai()
             continue
         elif scelta == "e":
             if not lista_adv:
@@ -2253,6 +2434,9 @@ def menu_principale(db: DnDDatabase, avventure: dict, personaggi: dict):
             try:
                 idx = int(scelta) - 1
                 if 0 <= idx < len(lista_adv):
+                    if not _avvisa_e_controlla_config_ai():
+                        time.sleep(1.2)
+                        continue
                     return lista_adv[idx], "local"
             except ValueError:
                 pass
@@ -3299,7 +3483,7 @@ def aggiorna_manuale_comandi_pdf(forza: bool = False, silenzioso: bool = False) 
 
     p2.text(45, 242, "/suoni                  : Attiva o disattiva gli effetti sonori retro chiptune 8-bit sintetizzati in Python puro.", "F2", 8.5, (0.54, 0, 0))
     p2.text(45, 228, "/suoni test             : Riproduce tutti gli 8 effetti sonori (dado, critico, fallimento, danno, tesoro, levelup, intro, magia).", "F1", 8, (0.3, 0.3, 0.3))
-    p2.text(45, 214, "/modello (o /ai)        : Visualizza il modello Gemini attivo e la catena di fallback automatica (default: gemini-3.8-flash).", "F2", 8.5, (0.54, 0, 0))
+    p2.text(45, 214, "/modello (o /ai)        : Modello del provider attivo. /provider <nome>: gemini, openai, deepseek, claude, custom. Menu [Z].", "F2", 8.5, (0.54, 0, 0))
     p2.text(45, 200, "/sql (o /db)            : Mostra le statistiche e lo stato del database relazionale SQLite dnd_becmi.db.", "F2", 8.5, (0.54, 0, 0))
     p2.text(45, 186, "/help (o /aiuto)        : Mostra la guida sintetica direttamente nel terminale di gioco.", "F2", 8.5, (0.54, 0, 0))
     p2.text(45, 172, "/help pdf (o /comandi pdf): Rigenera e apre questo Manuale dei Comandi in formato PDF A4 aggiornato.", "F2", 8.5, (0.54, 0, 0))
@@ -4578,21 +4762,43 @@ def esegui_sessione(db: DnDDatabase, avventura: dict, personaggi: dict, api_key:
             print(f"Avventure: {st['avventure']} | Messaggi cronologia: {st['messaggi']} | Note diario: {st['note']}")
             continue
 
+        if cmd in ["/provider", "/fornitore"] or cmd.startswith("/provider ") or cmd.startswith("/fornitore "):
+            parti = azione.split(maxsplit=1)
+            if len(parti) > 1 and parti[1].strip():
+                if imposta_provider_ai(parti[1].strip()):
+                    api_key = API_KEY_ATTIVA  # snapshot di sessione riallineato al nuovo provider
+                    print(f"\n{VERDE}Provider AI impostato su: {GRASSETTO}{info_provider_attivo()['label']}{RESET} (modello: {MODELLO}, chiave: {maschera_chiave(API_KEY_ATTIVA)})")
+                else:
+                    print(f"\n{GIALLO}Provider '{parti[1].strip()}' non valido.{RESET}")
+                    print(f"Provider disponibili: {', '.join(ai_providers.PROVIDERS.keys())}")
+            else:
+                print(f"\n{CIANO}{GRASSETTO}=== STATO PROVIDER AI ==={RESET}")
+                print(f"Provider attualmente attivo: {VERDE}{GRASSETTO}{info_provider_attivo()['label']} ({provider_attivo()}){RESET}")
+                print(f"Modello: {MODELLO} | Chiave: {maschera_chiave(API_KEY_ATTIVA)}")
+                print(f"Provider disponibili: {DIM}{', '.join(ai_providers.PROVIDERS.keys())}{RESET}")
+                print(f"{DIM}Per cambiare usa: /provider <nome> (es. /provider deepseek) o il menu [Z] dal Menu Principale.{RESET}")
+            continue
+
         if cmd in ["/modello", "/ai", "/model"] or cmd.startswith("/modello ") or cmd.startswith("/ai "):
             parti = azione.split(maxsplit=1)
             if len(parti) > 1:
                 nuovo_mod = parti[1].strip()
-                if nuovo_mod in MODELLI_FALLBACK:
+                if nuovo_mod:
                     MODELLO = nuovo_mod
-                    print(f"\n{VERDE}Modello AI impostato su: {GRASSETTO}{MODELLO}{RESET}")
+                    CONFIG_AI["model"] = nuovo_mod
+                    salva_stato_ai()
+                    print(f"\n{VERDE}Modello AI impostato su: {GRASSETTO}{MODELLO}{RESET} ({provider_attivo()})")
                 else:
-                    print(f"\n{GIALLO}Modello '{nuovo_mod}' non valido.{RESET}")
-                    print(f"Modelli disponibili: {', '.join(MODELLI_FALLBACK)}")
+                    print(f"\n{GIALLO}Modello vuoto: nessuna modifica.{RESET}")
             else:
                 print(f"\n{CIANO}{GRASSETTO}=== STATO MODELLO AI ==={RESET}")
+                print(f"Provider: {VERDE}{GRASSETTO}{info_provider_attivo()['label']} ({provider_attivo()}){RESET}")
                 print(f"Modello attualmente attivo: {VERDE}{GRASSETTO}{MODELLO}{RESET}")
-                print(f"Catena di fallback: {DIM}{' -> '.join(MODELLI_FALLBACK)}{RESET}")
-                print(f"{DIM}Per cambiare modello usa: /modello <nome> (es. /modello gemini-3.8-flash){RESET}")
+                if provider_attivo() == "gemini":
+                    print(f"Catena di fallback: {DIM}{' -> '.join(MODELLI_FALLBACK)}{RESET}")
+                else:
+                    print(f"Modelli suggeriti: {DIM}{', '.join(ai_providers.modelli_provider(provider_attivo())) or '(liberi)'}{RESET}")
+                print(f"{DIM}Per cambiare modello usa: /modello <nome>; per il provider: /provider <nome> oppure [Z] dal Menu Principale.{RESET}")
             continue
 
         if cmd in ["/inventario", "/zaino", "/equip", "inventario", "zaino"] or cmd.startswith("/inventario ") or cmd.startswith("/zaino ") or cmd.startswith("/equip "):
@@ -4904,25 +5110,87 @@ def esegui_sessione(db: DnDDatabase, avventura: dict, personaggi: dict, api_key:
                 db.rimuovi_ultimo_messaggio(avventura["id"])
 
 
+def analizza_argomenti_ai(argv):
+    """Unica compatibilita' CLI rimasta: la chiave posizionale storica.
+
+    La configurazione della sorgente AI (provider, chiave, modello,
+    base URL) avviene SOLO dentro l'applicativo, con il menu [Z] del
+    Menu Principale: i vecchi flag --provider/--model/--base-url/
+    --api-key vengono ignorati (con avviso) per non confondere.
+    """
+    cli = {}
+    flag_rimossi = {"--provider", "--model", "--modello", "--base-url", "--api-key", "--chiave"}
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-h", "--help"):
+            cli["_help"] = True
+            return cli
+        if arg == "--join":
+            i += 2  # gestito prima di questa funzione in main()
+            continue
+        nome = arg.partition("=")[0]
+        if nome in flag_rimossi:
+            cli["_flag_rimossi"] = True
+            if "=" not in arg:
+                i += 1  # salta anche il valore del flag rimosso
+        elif arg.startswith("--"):
+            pass  # flag sconosciuto: ignorato
+        elif "api_key" not in cli:
+            # Sintassi storica: python3 dnd_fork.py CHIAVE_API (Gemini).
+            cli["api_key"] = arg.strip()
+            cli["provider"] = "gemini"
+        i += 1
+    return cli
+
+
+def stampa_uso_ai():
+    print("Uso: python3 dnd_fork.py [CHIAVE_API_GEMINI]   (chiave posizionale storica, facoltativa)")
+    print("La sorgente AI si configura DENTRO l'applicativo, dal Menu Principale con il tasto [Z]:")
+    print(f"  provider ({', '.join(ai_providers.PROVIDERS.keys())}), chiave API, modello e base URL,")
+    print(f"  salvati in {ai_providers.CONFIG_FILE}. All'avvio si entra subito nel menu,")
+    print("  anche senza chiave: viene richiesta solo quando avvii un'avventura (menu [K]/[Z]).")
+
+
+def _avvisa_e_controlla_config_ai() -> bool:
+    """True se si puo' partire; altrimenti spiega nel menu cosa impostare con [Z]."""
+    info = info_provider_attivo()
+    if ai_providers.richiede_chiave(provider_attivo()) and not API_KEY_ATTIVA:
+        print(f"\n{GIALLO}⚠️ Chiave API {info['label']} non impostata.{RESET}")
+        if info.get("key_url"):
+            print(f"{DIM}Puoi ottenerla su: {info['key_url']}{RESET}")
+        print(f"{DIM}Impostala dal Menu Principale con [K] (chiave) o [Z] (sorgente AI completa).{RESET}")
+        return False
+    if provider_attivo() == "custom" and not ai_providers.normalizza_base_url(CONFIG_AI.get("base_url", ""), "custom"):
+        print(f"\n{GIALLO}⚠️ Base URL del provider custom non impostata.{RESET}")
+        print(f"{DIM}Impostala dal Menu Principale con [Z] (opzione 4).{RESET}")
+        return False
+    return True
+
+
 def main():
-    global API_KEY_ATTIVA
+    global API_KEY_ATTIVA, CONFIG_AI
     if "--join" in sys.argv:
         idx = sys.argv.index("--join")
         ip_target = sys.argv[idx + 1] if len(sys.argv) > idx + 1 else ""
         avvia_client_lan(ip_target)
         return
 
-    # 1. Se passata come argomento CLI (es. python3 dnd_fork.py AIzaSy...)
-    if len(sys.argv) > 1 and not sys.argv[1].startswith("--"):
-        API_KEY_ATTIVA = sys.argv[1].strip()
-    else:
-        # 2. Richiesta o caricamento interattivo all'avvio
-        API_KEY_ATTIVA = richiedi_api_key_interattiva(forza_richiesta=False)
-
-    if not API_KEY_ATTIVA:
-        print(f"\n{ROSSO}Avvio annullato: nessuna chiave API fornita.{RESET}")
-        print(f"{DIM}Per ottenere una chiave gratuita visita: https://aistudio.google.com/app/apikey{RESET}")
+    cli_ai = analizza_argomenti_ai(sys.argv)
+    if cli_ai.get("_help"):
+        stampa_uso_ai()
         return
+
+    if cli_ai.get("_flag_rimossi"):
+        print(f"{GIALLO}Nota: i flag --provider/--model/--base-url/--api-key non servono piu':")
+        print(f"la sorgente AI si configura dentro l'applicativo con il tasto [Z].{RESET}")
+
+    # Configurazione salvata dal menu [Z] > ambiente (fallback) > legacy
+    # .gemini_api_key; la chiave posizionale storica, se data, e' un
+    # override esplicito per questa sessione. Nessun prompt bloccante:
+    # si entra subito nel Menu Principale, anche senza chiave.
+    CONFIG_AI = ai_providers.risolvi_config(cli_ai)
+    sincronizza_stato_ai()
 
     api_key = API_KEY_ATTIVA
     db = DnDDatabase(DB_FILE)
@@ -4933,13 +5201,13 @@ def main():
 
         while True:
             avventura_scelta, modo = menu_principale(db, avventure, personaggi)
+            sincronizza_stato_ai()
             api_key = API_KEY_ATTIVA
             if modo == "exit":
                 print(f"\n{GIALLO}Arrivederci, avventuriero! Tutti i progressi sono salvati in {DB_FILE}.{RESET}")
                 break
             elif modo == "host_lan":
-                if not api_key:
-                    print(f"{ROSSO}Per ospitare una partita LAN serve la chiave API Gemini! Usa il menu [K].{RESET}")
+                if not _avvisa_e_controlla_config_ai():
                     time.sleep(1.5)
                     continue
                 avvia_host_lan(db, avventure, personaggi, api_key)
@@ -4948,8 +5216,7 @@ def main():
             elif modo == "join_lan":
                 avvia_client_lan()
             elif avventura_scelta:
-                if not api_key:
-                    print(f"{ROSSO}Chiave API Gemini mancante! Usa il menu [K] per impostarla.{RESET}")
+                if not _avvisa_e_controlla_config_ai():
                     time.sleep(1.5)
                     continue
                 esito = esegui_sessione(db, avventura_scelta, personaggi, api_key)

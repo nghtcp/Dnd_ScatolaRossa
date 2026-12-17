@@ -1,5 +1,6 @@
 # Credenziali e chiavi segrete
 .gemini_api_key
+.ai_config.json
 
 # Cache Python
 __pycache__/
