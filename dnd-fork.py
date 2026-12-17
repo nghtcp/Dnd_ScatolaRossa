@@ -18,6 +18,12 @@ import zlib
 import hashlib
 from datetime import datetime
 
+try:
+    import ai_providers
+except ImportError:  # avvio da un'altra directory
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import ai_providers
+
 DB_FILE = "dnd_becmi.db"
 ADVENTURES_FILE = "avventure_dnd.json"
 MODULI_DIR = "moduli_pdf"
@@ -43,6 +49,9 @@ DEFAULT_LAN_PORT = 5555
 CHIAVE_API_PREDEFINITA = ""
 KEY_FILE = ".gemini_api_key"
 API_KEY_ATTIVA = ""
+# Configurazione sorgente AI (provider/modello/base_url/chiavi per provider).
+# Default: Gemini, identico al comportamento storico. Vedi ai_providers.py.
+CONFIG_AI = ai_providers.config_vuota()
 
 VERDE = "\033[92m"
 GIALLO = "\033[93m"
@@ -57,6 +66,8 @@ SUONI_ATTIVI = True
 MODALITA_GIOCO_PREDEFINITA = "interattiva"
 MODALITA_GIOCO = MODALITA_GIOCO_PREDEFINITA
 AUTODADI_ATTIVI = (MODALITA_GIOCO == "classica")
+RACCONTO_PROGRESSIVO = False
+RACCONTO_INTERVALLO_TURNI = 3
 
 
 def carica_api_key_salvata() -> str:
@@ -103,30 +114,126 @@ def maschera_chiave(chiave: str) -> str:
     return f"{VERDE}{ch[:4]}...{ch[-4:]}{RESET}"
 
 
-def richiedi_api_key_interattiva(forza_richiesta=False) -> str:
-    if not forza_richiesta:
-        chiave = os.environ.get("GEMINI_API_KEY", "").strip()
-        if not chiave:
-            chiave = carica_api_key_salvata()
+def provider_attivo() -> str:
+    return ai_providers.normalizza_provider(CONFIG_AI.get("provider", "gemini")) or "gemini"
+
+
+def info_provider_attivo() -> dict:
+    return ai_providers.info_provider(provider_attivo())
+
+
+def chiave_provider(provider=None) -> str:
+    """Chiave del provider: config del menu [Z] > ambiente > legacy `.gemini_api_key`.
+
+    La chiave impostata dal menu dentro l'applicativo e' autorevole:
+    una variabile d'ambiente rimasta impostata non la scavalla.
+    """
+    provider = ai_providers.normalizza_provider(provider or provider_attivo()) or provider_attivo()
+    chiave = (CONFIG_AI.get("api_keys") or {}).get(provider, "")
+    if chiave:
+        return chiave
+    chiave = ai_providers.chiave_da_env(provider)
+    if chiave:
+        return chiave
+    if provider == "gemini":
+        return carica_api_key_salvata()
+    return ""
+
+
+def sincronizza_stato_ai():
+    """Allinea le globali storiche MODELLO/API_KEY_ATTIVA a CONFIG_AI."""
+    global MODELLO, API_KEY_ATTIVA
+    provider = provider_attivo()
+    CONFIG_AI["provider"] = provider
+    modello = (CONFIG_AI.get("model") or "").strip() or ai_providers.modello_default(provider)
+    CONFIG_AI["model"] = modello
+    MODELLO = modello
+    API_KEY_ATTIVA = chiave_provider(provider)
+    CONFIG_AI["api_key_attiva"] = API_KEY_ATTIVA
+    CONFIG_AI.setdefault("api_keys", {})
+    if API_KEY_ATTIVA:
+        CONFIG_AI["api_keys"][provider] = API_KEY_ATTIVA
+    return CONFIG_AI
+
+
+def salva_stato_ai() -> bool:
+    return ai_providers.salva_config(CONFIG_AI)
+
+
+def imposta_provider_ai(provider, salva=True) -> bool:
+    provider = ai_providers.normalizza_provider(provider)
+    if not provider:
+        return False
+    CONFIG_AI["provider"] = provider
+    if provider != "custom" and CONFIG_AI.get("model") not in ai_providers.modelli_provider(provider):
+        CONFIG_AI["model"] = ai_providers.modello_default(provider)
+    sincronizza_stato_ai()
+    if salva:
+        salva_stato_ai()
+    return True
+
+
+def imposta_chiave_provider(chiave, provider=None, salva=True):
+    provider = ai_providers.normalizza_provider(provider or provider_attivo()) or provider_attivo()
+    chiave = (chiave or "").strip()
+    CONFIG_AI.setdefault("api_keys", {})
+    if chiave:
+        CONFIG_AI["api_keys"][provider] = chiave
+    else:
+        CONFIG_AI["api_keys"].pop(provider, None)
+    if provider == "gemini":
+        # Mantiene in sincronia il file legacy usato da [K] e dalle vecchie versioni.
         if chiave:
+            salva_api_key(chiave)
+        else:
+            elimina_api_key_salvata()
+    if provider == provider_attivo():
+        sincronizza_stato_ai()
+    if salva:
+        salva_stato_ai()
+    return chiave
+
+
+def rimuovi_chiave_provider(provider=None):
+    provider = ai_providers.normalizza_provider(provider or provider_attivo()) or provider_attivo()
+    imposta_chiave_provider("", provider)
+
+
+def richiedi_api_key_interattiva(forza_richiesta=False) -> str:
+    """Restituisce (o chiede) la chiave API del provider attivo.
+
+    Per i provider custom a chiave opzionale (es. Ollama in locale) un
+    Invio a vuoto chiude la richiesta senza chiave.
+    """
+    provider = provider_attivo()
+    info = ai_providers.info_provider(provider)
+    if not forza_richiesta:
+        chiave = chiave_provider(provider)
+        if chiave or not info["richiede_chiave"]:
+            sincronizza_stato_ai()
             return chiave
 
     os.system("clear" if os.name == "posix" else "cls")
     print(LOGO_INTRO)
     print(f"{CIANO}{GRASSETTO}================================================================================================{RESET}")
-    print(f"{GIALLO}{GRASSETTO}🔑 AUTENTICAZIONE GOOGLE GEMINI AI - D&D BECMI FORK{RESET}")
+    print(f"{GIALLO}{GRASSETTO}AUTENTICAZIONE {info['label'].upper()} AI - D&D BECMI FORK{RESET}")
     print(f"{CIANO}{GRASSETTO}================================================================================================{RESET}\n")
-    print("Questo fork richiede l'inserimento di una chiave API Google Gemini per animare il Dungeon Master AI.")
-    print(f"Puoi ottenerne una gratuitamente in pochi secondi su: {VERDE}https://aistudio.google.com/app/apikey{RESET}\n")
+    print(f"Provider attivo: {VERDE}{GRASSETTO}{info['label']}{RESET} | Modello: {(CONFIG_AI.get('model') or '').strip() or ai_providers.modello_default(provider)}")
+    print("Questo fork usa la chiave API del provider selezionato per animare il Dungeon Master AI.")
+    if info.get("key_url"):
+        print(f"Puoi ottenere una chiave su: {VERDE}{info['key_url']}{RESET}")
+    if provider == "custom":
+        print(f"{DIM}Per server locali (Ollama/LM Studio) puoi lasciare la chiave vuota: premi Invio.{RESET}")
+    print(f"{DIM}In alternativa: variabile d'ambiente {', '.join(info['env_keys'])} oppure menu [Z] dal Menu Principale.{RESET}\n")
 
-    chiave_esistente = carica_api_key_salvata() or os.environ.get("GEMINI_API_KEY", "").strip()
+    chiave_esistente = chiave_provider(provider)
     if chiave_esistente:
         print(f"Chiave attualmente memorizzata: {maschera_chiave(chiave_esistente)}")
         print(f"{DIM}(Premi Invio per confermare la chiave memorizzata, oppure inseriscine una nuova){RESET}\n")
 
     while True:
         try:
-            inp = input(f"{VERDE}{GRASSETTO}Inserisci la tua Gemini API Key (o 'q' per uscire) > {RESET}").strip()
+            inp = input(f"{VERDE}{GRASSETTO}Inserisci la tua {info['label']} API Key (o 'q' per uscire) > {RESET}").strip()
         except (KeyboardInterrupt, EOFError):
             print()
             return ""
@@ -137,21 +244,28 @@ def richiedi_api_key_interattiva(forza_richiesta=False) -> str:
         if not inp and chiave_esistente:
             return chiave_esistente
 
+        if not inp and not info["richiede_chiave"]:
+            print(f"{GIALLO}Nessuna chiave: continuero' senza autenticazione verso {info['label']}.{RESET}")
+            time.sleep(1)
+            return ""
+
         if inp:
-            if len(inp) < 15:
+            if provider != "custom" and len(inp) < 15:
                 print(f"{ROSSO}⚠️ La chiave inserita sembra troppo corta o non valida. Riprova o premi 'q' per uscire.{RESET}")
                 continue
 
-            salva = input(f"\n{CIANO}Vuoi salvare la chiave in locale ({KEY_FILE}) per i prossimi avvii? (s/n) [s] > {RESET}").strip().lower()
+            salva = input(f"\n{CIANO}Vuoi salvare la chiave in locale ({ai_providers.CONFIG_FILE}) per i prossimi avvii? (s/n) [s] > {RESET}").strip().lower()
             if salva not in ["n", "no"]:
-                if salva_api_key(inp):
-                    print(f"{VERDE}✓ Chiave salvata in {KEY_FILE} con permessi protetti (0600).{RESET}")
-                else:
-                    print(f"{GIALLO}Impossibile scrivere il file {KEY_FILE}. La chiave sarà attiva per questa sessione.{RESET}")
+                imposta_chiave_provider(inp, provider, salva=True)
+                print(f"{VERDE}✓ Chiave salvata in {ai_providers.CONFIG_FILE} con permessi protetti (0600).{RESET}")
+                if provider == "gemini":
+                    print(f"{DIM}Sincronizzata anche in {KEY_FILE} per compatibilita'.{RESET}")
             else:
+                imposta_chiave_provider(inp, provider, salva=False)
                 print(f"{GIALLO}La chiave sarà memorizzata solo per questa sessione in RAM.{RESET}")
             time.sleep(1)
             return inp
+
 
 # ==============================================================================
 # MOTORE PROGRESSIONE COMPLETA BECMI (BASIC, EXPERT, COMPANION, MASTER, IMMORTAL)
@@ -287,7 +401,8 @@ class DnDDatabase:
                     party_json TEXT DEFAULT '[]',
                     data_aggiornamento TEXT NOT NULL,
                     modulo_pdf TEXT DEFAULT '',
-                    modulo_testo TEXT DEFAULT ''
+                    modulo_testo TEXT DEFAULT '',
+                    racconto_json TEXT DEFAULT '[]'
                 );
 
                 CREATE TABLE IF NOT EXISTS messaggi_storia (
@@ -316,6 +431,8 @@ class DnDDatabase:
                 self.conn.execute("ALTER TABLE avventure ADD COLUMN party_json TEXT DEFAULT '[]'")
             if "stato_dungeon_json" not in cols:
                 self.conn.execute("ALTER TABLE avventure ADD COLUMN stato_dungeon_json TEXT DEFAULT '{}'")
+            if "racconto_json" not in cols:
+                self.conn.execute("ALTER TABLE avventure ADD COLUMN racconto_json TEXT DEFAULT '[]'")
             cols_pg = [r["name"] for r in self.conn.execute("PRAGMA table_info(personaggi)").fetchall()]
             if "incantesimi_json" not in cols_pg:
                 self.conn.execute("ALTER TABLE personaggi ADD COLUMN incantesimi_json TEXT DEFAULT '{}'")
@@ -399,10 +516,12 @@ class DnDDatabase:
             "torcia_attiva": adv.get("torcia_attiva", True)
         }
         st_dungeon_str = json.dumps(st_dungeon, ensure_ascii=False)
+        racconto = adv.get("racconto") if isinstance(adv.get("racconto"), list) else []
+        racconto_str = json.dumps(racconto, ensure_ascii=False)
         with self.conn:
             self.conn.execute("""
-                INSERT INTO avventure (id, titolo, eroe_nome, party_json, data_aggiornamento, modulo_pdf, modulo_testo, stato_dungeon_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO avventure (id, titolo, eroe_nome, party_json, data_aggiornamento, modulo_pdf, modulo_testo, stato_dungeon_json, racconto_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     titolo = excluded.titolo,
                     eroe_nome = excluded.eroe_nome,
@@ -410,12 +529,13 @@ class DnDDatabase:
                     data_aggiornamento = excluded.data_aggiornamento,
                     modulo_pdf = excluded.modulo_pdf,
                     modulo_testo = excluded.modulo_testo,
-                    stato_dungeon_json = excluded.stato_dungeon_json
+                    stato_dungeon_json = excluded.stato_dungeon_json,
+                    racconto_json = excluded.racconto_json
             """, (
                 adv["id"], adv["titolo"], eroe_principale, party_str,
                 adv.get("data", datetime.now().strftime("%d/%m/%Y %H:%M")),
                 adv.get("modulo_pdf", ""), adv.get("modulo_testo", ""),
-                st_dungeon_str
+                st_dungeon_str, racconto_str
             ))
 
     def aggiungi_messaggio(self, avventura_id: str, ruolo: str, testo: str):
@@ -495,6 +615,13 @@ class DnDDatabase:
                 st_dungeon = json.loads(r["stato_dungeon_json"] or "{}")
             except Exception:
                 st_dungeon = {}
+            try:
+                colonne = r.keys()
+                racconto = json.loads(r["racconto_json"] or "[]") if "racconto_json" in colonne else []
+                if not isinstance(racconto, list):
+                    racconto = []
+            except Exception:
+                racconto = []
 
             avventure[adv_id] = {
                 "id": adv_id,
@@ -507,6 +634,7 @@ class DnDDatabase:
                 "modulo_pdf": r["modulo_pdf"] or "",
                 "modulo_testo": r["modulo_testo"] or "",
                 "stato_dungeon": st_dungeon,
+                "racconto": racconto,
                 "torcia_turni_rimasti": st_dungeon.get("torcia_turni", 6),
                 "torcia_attiva": st_dungeon.get("torcia_attiva", True)
             }
@@ -911,6 +1039,7 @@ HELP_TESTO = f"""{CIANO}{GRASSETTO}=== GUIDA AI COMANDI - D&D SCATOLA ROSSA (v9.
   {VERDE}/ambiente{RESET} [tipo]         Mostra o imposta l'ambiente (taverna, citta, dungeon, auto).
   {VERDE}/incontri{RESET} [raro|norm|off]Regola la frequenza incontri erranti dungeon (default: rari con cooldown).
   {VERDE}/modalita{RESET} [interattiva|classica] Alterna tra modalità 'interattiva' (chiamata dadi DM) e 'classica' (auto).
+  {VERDE}/racconto{RESET} [on|off|scrivi|esporta] Racconto Progressivo: il DM scrive capitoli di romanzo ogni 3 turni/eventi.
 
 {GIALLO}Dadi e Strumenti di Esplorazione:{RESET}
   {VERDE}/d20{RESET} (o /d8+1, /2d6)     Tira dadi reali dal tuo PC e invia il risultato al Dungeon Master.
@@ -919,8 +1048,9 @@ HELP_TESTO = f"""{CIANO}{GRASSETTO}=== GUIDA AI COMANDI - D&D SCATOLA ROSSA (v9.
   {VERDE}/suoni{RESET} (o /suoni test)   Attiva/disattiva gli effetti sonori o esegue il test audio retro.
 
 {GIALLO}Database SQLite, Navigazione e Uscita:{RESET}
-  {VERDE}/esporta{RESET} (o /esporta pdf) Esporta cronaca Markdown, mappa tattica o scheda in PDF A4.
-  {VERDE}/modello{RESET} (o /ai)         Mostra o imposta il modello Gemini attivo e la catena di fallback.
+  {VERDE}/esporta{RESET} (o /esporta pdf) Esporta cronaca Markdown, mappa tattica, scheda PDF A4 o il racconto (/esporta racconto).
+  {VERDE}/modello{RESET} (o /ai)         Mostra o imposta il modello AI del provider attivo.
+  {VERDE}/provider{RESET} <nome>       Mostra o cambia sorgente AI (gemini, openai, deepseek, claude, custom). Menu [Z].
   {VERDE}/sql{RESET} (o /db)             Mostra stato e statistiche del database SQLite ({DB_FILE}).
   {VERDE}/storico{RESET}                 Mostra gli ultimi 3 turni dell'avventura corrente.
   {VERDE}/riassunto{RESET}               Comprime la memoria per mantenere veloce l'IA nelle partite lunghe.
@@ -1369,7 +1499,226 @@ def migra_json_in_sqlite(db: DnDDatabase):
     return db.carica_tutte_avventure(), db.carica_tutti_personaggi()
 
 
-def costruisci_system_prompt(eroi_party: list, avventura=None):
+# ==============================================================================
+# RACCONTO PROGRESSIVO (romanzo dell'avventura)
+# ==============================================================================
+
+def racconto_abilitato(avventura) -> bool:
+    if not isinstance(avventura, dict):
+        return RACCONTO_PROGRESSIVO
+    st_d = avventura.get("stato_dungeon") or {}
+    return bool(st_d.get("racconto_progressivo", RACCONTO_PROGRESSIVO))
+
+
+def capitoli_racconto(avventura) -> list:
+    if not isinstance(avventura, dict):
+        return []
+    cap = avventura.get("racconto")
+    if isinstance(cap, list):
+        return [c for c in cap if isinstance(c, dict) and str(c.get("testo", "")).strip()]
+    return []
+
+
+def ultimo_capitolo_racconto(avventura):
+    capitoli = capitoli_racconto(avventura)
+    return capitoli[-1] if capitoli else None
+
+
+def segna_evento_racconto(avventura, motivo: str):
+    """Segna un evento narrativo (riposo lungo, level-up) per il prossimo capitolo."""
+    if not racconto_abilitato(avventura):
+        return
+    st_d = avventura.setdefault("stato_dungeon", {})
+    st_d["racconto_evento_pendente"] = motivo
+
+
+def prossimo_motivo_racconto(avventura, turno_attuale: int):
+    """Motivo per cui generare un capitolo in questo turno, oppure None."""
+    if not racconto_abilitato(avventura):
+        return None
+    st_d = avventura.setdefault("stato_dungeon", {})
+    pendente = st_d.pop("racconto_evento_pendente", None)
+    if pendente:
+        return str(pendente)
+    capitoli = capitoli_racconto(avventura)
+    ultimo_turno = max((int(c.get("turno", 0) or 0) for c in capitoli), default=0)
+    if turno_attuale - ultimo_turno >= RACCONTO_INTERVALLO_TURNI:
+        return f"turno {turno_attuale}"
+    return None
+
+
+def aggiungi_capitolo_racconto(avventura, testo: str, motivo: str = "", turno: int = 0) -> dict:
+    testo = (testo or "").strip()
+    if not isinstance(avventura.get("racconto"), list):
+        avventura["racconto"] = []
+    capitolo = {
+        "turno": int(turno),
+        "motivo": motivo or "",
+        "timestamp": datetime.now().strftime("%d/%m/%Y %H:%M"),
+        "testo": testo,
+    }
+    if testo:
+        avventura["racconto"].append(capitolo)
+    return capitolo
+
+
+def costruisci_blocco_istruzione_racconto(motivo: str, avventura) -> str:
+    ultimo = ultimo_capitolo_racconto(avventura)
+    continuita = ""
+    if ultimo:
+        coda = str(ultimo.get("testo", ""))[-1400:]
+        continuita = (
+            "\nPer continuità, ecco la parte finale dell'ultimo capitolo già scritto "
+            f"(NON ripeterla, prosegui da lì):\n\"\"\"{coda}\"\"\"\n"
+        )
+    return (
+        "\n\nISTRUZIONE OBBLIGATORIA - RACCONTO PROGRESSIVO (CAPITOLO): "
+        f"Motivo di questo capitolo: {motivo}. "
+        "Dopo la domanda finale 'Cosa fate?' aggiungi SEMPRE in fondo alla tua risposta un blocco esattamente nel formato: "
+        "[RACCONTO: <testo del capitolo>]. "
+        "Il <testo del capitolo> deve essere prosa letteraria in italiano, in terza persona, di circa 150-220 parole, "
+        "che racconta SOLO gli eventi realmente accaduti finora (scelte dei personaggi, esiti dei dadi, conseguenze), "
+        "senza inventare fatti nuovi, senza domande, senza titoli e senza parentesi quadre al suo interno. "
+        "Chiuso il blocco, non aggiungere altro testo dopo." + continuita
+    )
+
+
+def estrai_blocco_racconto(testo: str):
+    """Separa il blocco [RACCONTO: ...] dal resto della risposta del DM."""
+    if not testo:
+        return testo or "", None
+    trovato = re.search(r"\[\s*RACCONTO\s*:\s*(.*?)\]\s*$", testo, flags=re.DOTALL | re.IGNORECASE)
+    if not trovato:
+        trovato = re.search(r"\[\s*RACCONTO\s*\](.*?)\[\s*/\s*RACCONTO\s*\]", testo, flags=re.DOTALL | re.IGNORECASE)
+    if not trovato:
+        trovato = re.search(r"\[\s*RACCONTO\s*:\s*(.*?)\]", testo, flags=re.DOTALL | re.IGNORECASE)
+    if not trovato:
+        return testo, None
+    capitolo = (trovato.group(1) or "").strip()
+    pulito = (testo[:trovato.start()] + testo[trovato.end():]).strip()
+    pulito = re.sub(r"\n{3,}", "\n\n", pulito)
+    return pulito, (capitolo or None)
+
+
+def genera_capitolo_racconto_manuale(db, avventura, eroi_party, api_key, motivo="richiesta manuale"):
+    """Genera su richiesta un capitolo del racconto dalla storia corrente."""
+    ultimo = ultimo_capitolo_racconto(avventura)
+    continuita = ""
+    if ultimo:
+        continuita = (
+            "\nUltimo capitolo già scritto (prosegui da qui senza ripeterlo):\n"
+            f"\"\"\"{str(ultimo.get('testo', ''))[-3000:]}\"\"\"\n"
+        )
+    sistema = (
+        "Sei il cronista ufficiale di una campagna di Dungeons & Dragons BECMI. "
+        "Scrivi in italiano, in terza persona, un capitolo di racconto letterario di circa 180-250 parole. "
+        "Racconta SOLO gli eventi realmente accaduti nella storia fornita (scelte del gruppo, esiti dei dadi, conseguenze), "
+        "senza inventare fatti nuovi e senza domande finali. Rispondi esclusivamente con il testo del capitolo, "
+        "senza titolo, senza virgolette e senza parentesi quadre." + continuita
+    )
+    testo = chiama_gemini(avventura.get("storia", []), api_key, sistema, desc_attesa="sta scrivendo il capitolo del racconto")
+    testo = (testo or "").strip()
+    if "[RACCONTO" in testo.upper():
+        _, estratto = estrai_blocco_racconto(testo)
+        if estratto:
+            testo = estratto
+    turno = len(avventura.get("storia", [])) // 2
+    capitolo = aggiungi_capitolo_racconto(avventura, testo, motivo=motivo, turno=turno)
+    db.salva_metadati_avventura(avventura)
+    return capitolo
+
+
+def mostra_racconto(avventura):
+    capitoli = capitoli_racconto(avventura)
+    stato = "ATTIVO" if racconto_abilitato(avventura) else "DISATTIVO"
+    print(f"{CIANO}{GRASSETTO}=== RACCONTO PROGRESSIVO: {avventura.get('titolo', 'Avventura').upper()} ==={RESET}")
+    print(f"{DIM}Stato: {stato} | Capitoli: {len(capitoli)} | Generazione automatica ogni {RACCONTO_INTERVALLO_TURNI} turni + riposi lunghi e passaggi di livello{RESET}\n")
+    if not capitoli:
+        print(f"{GIALLO}Nessun capitolo scritto finora.{RESET} Usa '/racconto scrivi' per generarne uno subito oppure '/racconto on' per attivare la scrittura progressiva.")
+        return
+    for idx, cap in enumerate(capitoli, 1):
+        print(f"{GIALLO}{GRASSETTO}--- Capitolo {idx}{DIM} (turno {cap.get('turno', 0)}, {cap.get('motivo', '')}, {cap.get('timestamp', '')}){RESET}{GIALLO}{GRASSETTO} ---{RESET}")
+        print(cap.get("testo", "").strip())
+        print()
+
+
+def esporta_racconto_markdown(avventura: dict):
+    capitoli = capitoli_racconto(avventura)
+    if not capitoli:
+        print(f"{GIALLO}Nessun capitolo del racconto da esportare. Attiva il Racconto Progressivo o usa '/racconto scrivi'.{RESET}")
+        return None
+    os.makedirs("cronache", exist_ok=True)
+    titolo_pulito = re.sub(r"[^\w\-_]", "_", avventura.get("titolo", "avventura")).strip("_")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M")
+    percorso = os.path.join("cronache", f"racconto_{titolo_pulito}_{timestamp}.md")
+    party = [p for p in (avventura.get("party") or [avventura.get("eroe", "")]) if p]
+    righe = [f"# 📖 {avventura.get('titolo', 'Avventura')} — Racconto dell'Avventura", ""]
+    righe.append(f"- **Compagnia:** {', '.join(party)}")
+    righe.append(f"- **Capitoli:** {len(capitoli)}")
+    righe.append(f"- **Esportato il:** {datetime.now().strftime('%d/%m/%Y %H:%M')}")
+    righe.append("")
+    for idx, cap in enumerate(capitoli, 1):
+        righe.append(f"## Capitolo {idx} — Turno {cap.get('turno', 0)} ({cap.get('motivo', '')})")
+        righe.append("")
+        righe.append(cap.get("testo", "").strip())
+        righe.append("")
+    with open(percorso, "w", encoding="utf-8") as f:
+        f.write("\n".join(righe) + "\n")
+    suona("tesoro")
+    print(f"\n{VERDE}{GRASSETTO}Racconto esportato con successo!{RESET}")
+    print(f"{CIANO}Percorso file:{RESET} {os.path.abspath(percorso)}")
+    return percorso
+
+
+def gestisci_comando_racconto(db, eroi_party, avventura, azione, api_key):
+    parti = azione.split(maxsplit=1)
+    sub = parti[1].strip().lower() if len(parti) > 1 else ""
+    st_d = avventura.setdefault("stato_dungeon", {})
+    if sub in ["on", "attiva", "attivo", "si", "sì", "1"]:
+        st_d["racconto_progressivo"] = True
+        db.salva_metadati_avventura(avventura)
+        print(f"\n{VERDE}📖 Racconto Progressivo ATTIVATO per questa avventura.{RESET}")
+        print(f"{DIM}Un nuovo capitolo verrà scritto dal DM ogni {RACCONTO_INTERVALLO_TURNI} turni, dopo i riposi lunghi e ai passaggi di livello.{RESET}")
+        return
+    if sub in ["off", "disattiva", "disattivo", "no", "0"]:
+        st_d["racconto_progressivo"] = False
+        st_d.pop("racconto_evento_pendente", None)
+        db.salva_metadati_avventura(avventura)
+        print(f"\n{ROSSO}📖 Racconto Progressivo DISATTIVATO per questa avventura.{RESET} I capitoli già scritti restano disponibili con /racconto.")
+        return
+    if sub in ["toggle", "cambia"]:
+        st_d["racconto_progressivo"] = not racconto_abilitato(avventura)
+        if not st_d["racconto_progressivo"]:
+            st_d.pop("racconto_evento_pendente", None)
+        db.salva_metadati_avventura(avventura)
+        stato = "ATTIVATO" if st_d["racconto_progressivo"] else "DISATTIVATO"
+        print(f"\n{GIALLO}📖 Racconto Progressivo {stato}.{RESET}")
+        return
+    if sub in ["scrivi", "genera", "forza", "nuovo", "capitolo"]:
+        try:
+            capitolo = genera_capitolo_racconto_manuale(db, avventura, eroi_party, api_key, motivo="richiesta manuale")
+        except Exception as e:
+            print(f"{ROSSO}Impossibile generare il capitolo del racconto:{RESET}", e)
+            return
+        if not capitolo.get("testo"):
+            print(f"{GIALLO}Il DM non ha prodotto testo per il capitolo.{RESET}")
+            return
+        n = len(capitoli_racconto(avventura))
+        print(f"\n{GIALLO}{GRASSETTO}=== CAPITOLO {n} DEL RACCONTO ==={RESET}\n{capitolo['testo']}\n")
+        print(f"{DIM}Capitolo salvato. Usa /racconto per leggere tutti i capitoli o /racconto esporta per il file Markdown.{RESET}")
+        return
+    if sub in ["esporta", "export", "salva", "md"]:
+        esporta_racconto_markdown(avventura)
+        return
+    if sub in ["stato", "status"]:
+        stato = "ATTIVO" if racconto_abilitato(avventura) else "DISATTIVO"
+        print(f"\n{CIANO}Racconto Progressivo: {GRASSETTO}{stato}{RESET} | Capitoli: {len(capitoli_racconto(avventura))}")
+        return
+    mostra_racconto(avventura)
+    print(f"{DIM}Comandi: /racconto [on|off|toggle|scrivi|esporta|stato]{RESET}")
+
+
+def costruisci_system_prompt(eroi_party: list, avventura=None, racconto_motivo=None):
     blocco_modulo = ""
     if avventura:
         mod_nome = avventura.get("modulo_pdf", "")
@@ -1460,6 +1809,10 @@ def costruisci_system_prompt(eroi_party: list, avventura=None):
             "riportandoli comunque in chiaro tra parentesi quadre [...] nella tua narrazione! "
         )
 
+    blocco_racconto = ""
+    if racconto_motivo:
+        blocco_racconto = costruisci_blocco_istruzione_racconto(racconto_motivo, avventura)
+
     return (
         "Agisci come un Dungeon Master esperto di Dungeons & Dragons Edizione Mentzer / BECMI completa "
         "(Basic, Expert, Companion, Master, Immortal - Livelli 1-36 e Ranghi Immortali) in lingua italiana. "
@@ -1472,10 +1825,12 @@ def costruisci_system_prompt(eroi_party: list, avventura=None):
         "6. Chiudi SEMPRE ogni messaggio con una riga vuota, poi TUTTI i riquadri aggiornati del party (una riga per ogni personaggio) e infine la domanda:\n"
         f"{blocco_riquadri}\nCosa fate?"
         + blocco_modulo
+        + blocco_racconto
     )
 
 
-def aggiorna_party_da_riquadro(eroi_party: list, testo_dm: str):
+def aggiorna_party_da_riquadro(eroi_party: list, testo_dm: str, avventura=None):
+    livello_salito = False
     for eroe in eroi_party:
         nome_esc = re.escape(eroe["nome"])
         pat_nome = rf"\[\s*{nome_esc}\s*\|\s*PF:\s*(-?\d+)/(\d+)\s*\|\s*CA:\s*(-?\d+).*?\|\s*MO:\s*(\d+)\s*\|\s*PE:\s*(\d+)\]"
@@ -1494,7 +1849,11 @@ def aggiorna_party_da_riquadro(eroi_party: list, testo_dm: str):
                 suona("danno")
             elif eroe["mo"] > vecchie_mo:
                 suona("tesoro")
-            verifica_passaggio_livello(eroe)
+            if verifica_passaggio_livello(eroe):
+                livello_salito = True
+
+    if livello_salito and avventura is not None:
+        segna_evento_racconto(avventura, "passaggio di livello")
 
     if "20 ->" in testo_dm or "20 naturale" in testo_dm.lower() or "critico" in testo_dm.lower():
         suona("critico")
@@ -1644,9 +2003,10 @@ def pulisci_schermo(avventura, eroi_party: list, ruolo_rete=""):
     tempo_str = f"{minuti_tot // 60}h {minuti_tot % 60:02d}m"
     badge_rete = f" | {MAGENTA}{ruolo_rete}{RESET}" if ruolo_rete else ""
     mod_badge = f"{VERDE}🎲 Interattiva{RESET}" if st_dungeon.get("modalita_gioco", MODALITA_GIOCO) == "interattiva" else f"{GIALLO}🎲 Classica{RESET}"
-    print(f"{ROSSO}{GRASSETTO}=== D&D BECMI [SQLite] ==={RESET} {GIALLO}{avventura['titolo']}{RESET} {DIM}| Turno {turno} ({tempo_str}){RESET} | {stato_luce} | {mod_badge} | {CIANO}DM AI: {VERDE}{GRASSETTO}{MODELLO}{RESET}{badge_rete}")
+    racc_badge = f" | {MAGENTA}📖 Racconto{RESET}" if racconto_abilitato(avventura) else ""
+    print(f"{ROSSO}{GRASSETTO}=== D&D BECMI [SQLite] ==={RESET} {GIALLO}{avventura['titolo']}{RESET} {DIM}| Turno {turno} ({tempo_str}){RESET} | {stato_luce} | {mod_badge}{racc_badge} | {CIANO}DM AI: {VERDE}{GRASSETTO}{MODELLO}{RESET}{badge_rete}")
     print(f"{CIANO}Party:{RESET} {nomi_str}")
-    print(f"{CIANO}Comandi:{RESET} /gruppo | /scheda | /inventario | /magia | /lancia | /modalita | /torcia | /ambiente | /incontri | /mappa | /esporta | /stop  {MAGENTA}[DM AI: {VERDE}{GRASSETTO}{MODELLO}{MAGENTA}]{RESET}")
+    print(f"{CIANO}Comandi:{RESET} /gruppo | /scheda | /inventario | /magia | /lancia | /modalita | /racconto | /torcia | /ambiente | /incontri | /mappa | /esporta | /stop  {MAGENTA}[DM AI: {VERDE}{GRASSETTO}{MODELLO}{MAGENTA}]{RESET}")
     print(f"{DIM}" + "-" * 96 + f"{RESET}\n")
 
 
@@ -1702,11 +2062,19 @@ def normalizza_storia_gemini(raw_contents):
     return puliti
 
 
-def chiama_gemini(storia, api_key, system_prompt, pdf_path=None, desc_attesa="sta valutando la scena e tirando i dadi"):
+def chiama_ai(storia, api_key, system_prompt, pdf_path=None, desc_attesa="sta valutando la scena e tirando i dadi"):
+    """Chiama il provider AI attivo (Gemini/OpenAI/DeepSeek/Claude/custom).
+
+    La firma e la finestra contestuale restano quelle storiche di
+    ``chiama_gemini``; cambiano URL/payload/parsing gestiti da
+    ``ai_providers``. I PDF di modulo: inline per Gemini, blocco
+    ``document`` per Claude, testo estratto (pdftotext) per gli
+    endpoint OpenAI-compatibili.
+    """
     global MODELLO
     contents_invio = normalizza_storia_gemini(storia)
 
-    # Finestra contestuale intelligente per mantenere le chiamate ultra-rapide (1-3s) ed evitare timeout su storie lunghe:
+    # Finestra contestuale intelligente (invariata): evita timeout su storie lunghe.
     if len(contents_invio) > 14:
         primo = contents_invio[0]
         idx_start = -12
@@ -1719,107 +2087,44 @@ def chiama_gemini(storia, api_key, system_prompt, pdf_path=None, desc_attesa="st
         }
         contents_invio = normalizza_storia_gemini([primo, ponte_dm] + recenti)
 
-    if pdf_path and os.path.exists(pdf_path) and contents_invio:
-        if os.path.getsize(pdf_path) <= 18 * 1024 * 1024:
+    cfg = dict(CONFIG_AI)
+    cfg["provider"] = provider_attivo()
+    cfg["model"] = MODELLO
+    # La chiave attiva corrente (sincronizzata dai menu [Z]/[K] e da
+    # /provider) vince sullo snapshot passato dai call-site storici:
+    # dopo un cambio provider in sessione la chiave vecchia sarebbe
+    # quella del provider precedente e l'autenticazione fallirebbe.
+    cfg["api_key_attiva"] = API_KEY_ATTIVA or (api_key or "").strip() or chiave_provider(cfg["provider"])
+    cfg.setdefault("api_keys", dict(CONFIG_AI.get("api_keys") or {}))
+    if cfg["api_key_attiva"]:
+        cfg["api_keys"][cfg["provider"]] = cfg["api_key_attiva"]
+
+    pdf_b64 = None
+    pdf_testo = ""
+    if pdf_path and os.path.exists(pdf_path):
+        kind = info_provider_attivo()["kind"]
+        if kind in ("gemini", "anthropic") and os.path.getsize(pdf_path) <= 18 * 1024 * 1024:
             with open(pdf_path, "rb") as f:
-                b64 = base64.b64encode(f.read()).decode("ascii")
-            contents_invio[0]["parts"].insert(0, {
-                "inlineData": {
-                    "mimeType": "application/pdf",
-                    "data": b64
-                }
-            })
+                pdf_b64 = base64.b64encode(f.read()).decode("ascii")
+        elif kind == "openai":
+            pdf_testo = estrai_testo_pdf(pdf_path)
 
-    payload = {
-        "systemInstruction": {"parts": [{"text": system_prompt}]},
-        "contents": contents_invio,
-        "generationConfig": {
-            "maxOutputTokens": 8192,
-            "temperature": 0.85
-        }
-    }
-    payload_str = json.dumps(payload)
-
-    ultimo_errore = "Nessun modello disponibile."
-    modelli_da_provare = [MODELLO] + [m for m in MODELLI_FALLBACK if m != MODELLO]
+    def _on_modello(nuovo_modello):
+        global MODELLO
+        MODELLO = nuovo_modello
+        CONFIG_AI["model"] = nuovo_modello
+        print(f"\n{GIALLO}⚠️ Cambio modello automatico: {GRASSETTO}{nuovo_modello}{RESET}")
 
     with IndicatoreAttesaDM(desc_attesa):
-        for idx, mod in enumerate(modelli_da_provare):
-            url_completo = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent"
-            for tentativo in range(2):
-                timeout_sec = "18" if tentativo == 0 else "22"
-                comando_curl = [
-                    "curl", "-s", "--max-time", timeout_sec, "-X", "POST",
-                    url_completo,
-                    "-H", "Content-Type: application/json",
-                    "-H", "x-goog-api-key: " + api_key.strip(),
-                    "-d", payload_str
-                ]
+        return ai_providers.chiama_provider(
+            cfg, contents_invio, system_prompt,
+            pdf_b64=pdf_b64, pdf_testo=pdf_testo, on_modello=_on_modello,
+        )
 
-                processo = subprocess.run(comando_curl, capture_output=True, text=True)
-                risposta_grezza = processo.stdout.strip()
 
-                if not risposta_grezza:
-                    err_det = processo.stderr.strip() if processo.stderr else f"Exit code {processo.returncode}"
-                    ultimo_errore = f"Timeout o risposta vuota dal server ({mod}) [{err_det}]."
-                    if tentativo == 0:
-                        time.sleep(0.8)
-                        continue
-                    else:
-                        # Al secondo tentativo fallito, passa immediatamente al modello successivo
-                        if idx < len(modelli_da_provare) - 1:
-                            prossimo = modelli_da_provare[idx + 1]
-                            MODELLO = prossimo
-                            break
-                        continue
-
-                try:
-                    risultato = json.loads(risposta_grezza)
-                except Exception:
-                    ultimo_errore = f"Risposta non valida dal server ({mod})."
-                    break
-
-                if "error" in risultato:
-                    err_msg = risultato["error"].get("message", str(risultato["error"]))
-                    err_code = risultato["error"].get("code", 0)
-                    ultimo_errore = f"{mod}: {err_msg}"
-                    err_lower = err_msg.lower()
-
-                    # Se la quota giornaliera è esaurita (429 per day limit), passa subito al prossimo modello
-                    if "per day limit" in err_lower or "quota exceeded" in err_lower or "resource_exhausted" in err_lower:
-                        if idx < len(modelli_da_provare) - 1:
-                            prossimo = modelli_da_provare[idx + 1]
-                            print(f"\n{GIALLO}⚠️ Quota esaurita su {mod}. Passaggio automatico al modello di riserva {prossimo}...{RESET}")
-                            MODELLO = prossimo
-                            break
-                        else:
-                            raise Exception(f"Quota giornaliera esaurita su tutti i modelli disponibili. Dettaglio: {err_msg}")
-
-                    # Riprova breve solo al primo tentativo se transiente (503 / spike)
-                    is_transient = err_code == 503 or any(k in err_lower for k in ["high demand", "overloaded", "spikes in demand"])
-                    if is_transient and tentativo == 0:
-                        time.sleep(1.5)
-                        continue
-
-                    # Se il modello non è disponibile o fallisce, passa automaticamente al prossimo modello nella catena
-                    if idx < len(modelli_da_provare) - 1:
-                        prossimo = modelli_da_provare[idx + 1]
-                        MODELLO = prossimo
-                        break
-                    else:
-                        raise Exception(err_msg)
-
-                if mod != MODELLO:
-                    MODELLO = mod
-                cand = risultato["candidates"][0]
-                finish_reason = cand.get("finishReason", "")
-                parts = cand.get("content", {}).get("parts", [])
-                testo_completo = "".join(p.get("text", "") for p in parts if "text" in p)
-                if finish_reason == "MAX_TOKENS":
-                    testo_completo += "\n\n[Nota: risposta troncata per limite token del modello]"
-                return testo_completo
-
-    raise Exception(ultimo_errore)
+def chiama_gemini(storia, api_key, system_prompt, pdf_path=None, desc_attesa="sta valutando la scena e tirando i dadi"):
+    """Alias storico: tutti i call-site esistenti passano da qui."""
+    return chiama_ai(storia, api_key, system_prompt, pdf_path=pdf_path, desc_attesa=desc_attesa)
 
 
 def tasto_premuto():
@@ -2037,7 +2342,7 @@ def crea_nuova_avventura(db: DnDDatabase, avventure: dict, personaggi: dict):
                 print(f"{VERDE}Testo estratto con successo ({len(modulo_testo)} caratteri).{RESET}")
             elif b64_pdf:
                 modulo_pdf = os.path.abspath(percorso_scelto)
-                print(f"{VERDE}PDF scansionato collegato direttamente alle API Gemini.{RESET}")
+                print(f"{VERDE}PDF scansionato collegato direttamente al provider AI attivo ({provider_attivo()}).{RESET}")
             titolo_default = os.path.splitext(os.path.basename(percorso_scelto))[0].replace("_", " ").replace("-", " ")
             titolo = input(f"{VERDE}Titolo avventura (Invio = '{titolo_default}', 0 = Menu) > {RESET}").strip()
             if titolo == "0":
@@ -2080,8 +2385,10 @@ def crea_nuova_avventura(db: DnDDatabase, avventure: dict, personaggi: dict):
         "note": "",
         "modulo_pdf": modulo_pdf,
         "modulo_testo": modulo_testo,
+        "racconto": [],
         "stato_dungeon": {
             "modalita_gioco": modalita_adv,
+            "racconto_progressivo": RACCONTO_PROGRESSIVO,
             "torcia_turni": 6,
             "torcia_attiva": False,
             "luce_ambientale": True,
@@ -2097,15 +2404,130 @@ def crea_nuova_avventura(db: DnDDatabase, avventure: dict, personaggi: dict):
     return nuova_adv
 
 
+def _scegli_provider_ai() -> bool:
+    print(f"\n{CIANO}{GRASSETTO}=== SORGENTE AI (PROVIDER) ==={RESET}")
+    nomi = list(ai_providers.PROVIDERS.keys())
+    for i, nome in enumerate(nomi, 1):
+        info = ai_providers.PROVIDERS[nome]
+        attivo = f" {VERDE}(ATTIVO){RESET}" if nome == provider_attivo() else ""
+        modelli = ", ".join(info["models"][:3]) or "modello libero (configurabile)"
+        print(f"  {VERDE}[{i}]{RESET} {info['label']} ({nome}) - {modelli}{attivo}")
+    scelta = input(f"\n{VERDE}Scegli provider [1-{len(nomi)}] (o scrivi il nome/alias) > {RESET}").strip().lower()
+    nome = ""
+    if scelta.isdigit() and 1 <= int(scelta) <= len(nomi):
+        nome = nomi[int(scelta) - 1]
+    else:
+        nome = ai_providers.normalizza_provider(scelta)
+    if not nome:
+        print(f"{GIALLO}Provider non valido: {scelta}{RESET}")
+        time.sleep(1)
+        return False
+    ok = imposta_provider_ai(nome)
+    info = ai_providers.info_provider(nome)
+    print(f"{VERDE}Provider AI impostato su: {GRASSETTO}{info['label']}{RESET} (modello: {MODELLO}, chiave: {maschera_chiave(API_KEY_ATTIVA)})")
+    time.sleep(1)
+    return ok
+
+
+def _scegli_modello_ai():
+    provider = provider_attivo()
+    info = ai_providers.info_provider(provider)
+    print(f"\n{CIANO}{GRASSETTO}=== SELEZIONE MODELLO {info['label'].upper()} ==={RESET}")
+    modelli = ai_providers.modelli_provider(provider)
+    for i, m in enumerate(modelli, 1):
+        attivo = f" {VERDE}(ATTIVO){RESET}" if m == MODELLO else ""
+        print(f"  [{i}] {m}{attivo}")
+    print(f"  {VERDE}[{len(modelli) + 1}]{RESET} Modello personalizzato (nome libero)...")
+    scelta_m = input(f"\n{VERDE}Scegli modello [1-{len(modelli) + 1}] o premi Invio per lasciare invariato: {RESET}").strip()
+    nuovo = ""
+    if scelta_m.isdigit():
+        n = int(scelta_m)
+        if 1 <= n <= len(modelli):
+            nuovo = modelli[n - 1]
+        elif n == len(modelli) + 1:
+            nuovo = input(f"{CIANO}Nome del modello: {RESET}").strip()
+    elif scelta_m:
+        nuovo = scelta_m
+    if nuovo:
+        CONFIG_AI["model"] = nuovo
+        sincronizza_stato_ai()
+        salva_stato_ai()
+        print(f"{VERDE}Modello AI impostato su: {GRASSETTO}{MODELLO}{RESET}")
+        time.sleep(1)
+
+
+def _scegli_base_url_ai():
+    provider = provider_attivo()
+    info = ai_providers.info_provider(provider)
+    effettiva = ai_providers.normalizza_base_url(CONFIG_AI.get("base_url", ""), provider)
+    print(f"\n{CIANO}{GRASSETTO}=== BASE URL {info['label'].upper()} ==={RESET}")
+    print(f"Attuale: {VERDE}{effettiva or '(non impostata)'}{RESET}")
+    print(f"Default del provider: {info['base_url'] or '(nessuno: obbligatoria per i custom)'}")
+    print(f"{DIM}Esempi: http://localhost:11434/v1 (Ollama), https://openrouter.ai/api/v1, https://api.groq.com/openai/v1{RESET}")
+    nuovo = input(f"{VERDE}Nuova base URL (Invio = ripristina il default del provider) > {RESET}").strip()
+    if nuovo and not (nuovo.startswith("http://") or nuovo.startswith("https://")):
+        print(f"{ROSSO}⚠️ La base URL deve iniziare con http:// o https:// - nessuna modifica.{RESET}")
+        time.sleep(1.2)
+        return
+    CONFIG_AI["base_url"] = nuovo
+    salva_stato_ai()
+    print(f"{VERDE}✓ Base URL aggiornata: {ai_providers.normalizza_base_url(nuovo, provider)}{RESET}")
+    time.sleep(1)
+
+
+def menu_configura_ai():
+    """Menu [Z]: configura provider, chiave, modello e base URL della sorgente AI."""
+    while True:
+        os.system("clear" if os.name == "posix" else "cls")
+        provider = provider_attivo()
+        info = ai_providers.info_provider(provider)
+        effettiva = ai_providers.normalizza_base_url(CONFIG_AI.get("base_url", ""), provider)
+        print(f"{CIANO}{GRASSETTO}=== [Z] CONFIGURA SORGENTE AI ==={RESET}\n")
+        print(f"Provider attivo : {VERDE}{GRASSETTO}{info['label']} ({provider}){RESET}")
+        print(f"Modello attivo  : {VERDE}{GRASSETTO}{MODELLO}{RESET}")
+        print(f"Base URL        : {effettiva or '(non impostata)'}")
+        print(f"Chiave API      : {maschera_chiave(API_KEY_ATTIVA)}")
+        print(f"Configurazione  : {ai_providers.CONFIG_FILE} (permessi 0600) | Ambiente: {', '.join(info['env_keys'])}")
+        print(f"\n  {VERDE}[1]{RESET} Cambia provider (Gemini, OpenAI, DeepSeek, Claude, Custom...)")
+        print(f"  {VERDE}[2]{RESET} Inserisci / modifica la chiave API del provider attivo")
+        print(f"  {VERDE}[3]{RESET} Seleziona il modello del provider attivo")
+        print(f"  {VERDE}[4]{RESET} Imposta la base URL (custom / override)")
+        print(f"  {ROSSO}[5]{RESET} Rimuovi la chiave salvata del provider attivo")
+        print(f"  {DIM}[0]{RESET} Torna al Menu Principale\n")
+        scelta = input(f"{VERDE}Scelta > {RESET}").strip()
+        if scelta in ["0", ""]:
+            return
+        elif scelta == "1":
+            _scegli_provider_ai()
+        elif scelta == "2":
+            nuova_k = richiedi_api_key_interattiva(forza_richiesta=True)
+            if nuova_k:
+                print(f"\n{VERDE}✓ Chiave API aggiornata per {info['label']}!{RESET}")
+            sincronizza_stato_ai()
+            time.sleep(1)
+        elif scelta == "3":
+            _scegli_modello_ai()
+        elif scelta == "4":
+            _scegli_base_url_ai()
+        elif scelta == "5":
+            file_legacy = " (incluso il file legacy .gemini_api_key)" if provider == "gemini" else ""
+            rimuovi_chiave_provider()
+            print(f"\n{GIALLO}✓ Chiave rimossa per {info['label']}{file_legacy}.{RESET}")
+            time.sleep(1)
+        else:
+            print(f"{GIALLO}Scelta non valida.{RESET}")
+            time.sleep(0.8)
+
+
 def menu_principale(db: DnDDatabase, avventure: dict, personaggi: dict):
-    global MODELLO, MODALITA_GIOCO, AUTODADI_ATTIVI, API_KEY_ATTIVA
+    global MODELLO, MODALITA_GIOCO, AUTODADI_ATTIVI, API_KEY_ATTIVA, RACCONTO_PROGRESSIVO
     while True:
         os.system("clear" if os.name == "posix" else "cls")
         print(LOGO_INTRO)
         stats = db.statistiche_db()
         ip_lan = ottieni_ip_locale()
         key_str = maschera_chiave(API_KEY_ATTIVA)
-        print(f"{DIM}SQLite: {stats['file']} ({stats['size_kb']} KB | {stats['personaggi']} Eroi | {stats['avventure']} Avventure) | Modello: {MODELLO} | Key: {key_str}{DIM} | IP LAN: {ip_lan}{RESET}")
+        print(f"{DIM}SQLite: {stats['file']} ({stats['size_kb']} KB | {stats['personaggi']} Eroi | {stats['avventure']} Avventure) | Provider: {provider_attivo()} | Modello: {MODELLO} | Key: {key_str}{DIM} | IP LAN: {ip_lan}{RESET}")
         print(f"{DIM}" + "=" * 96 + f"{RESET}\n")
 
         lista_adv = list(avventure.values())
@@ -2130,15 +2552,28 @@ def menu_principale(db: DnDDatabase, avventure: dict, personaggi: dict):
         print(f"  {MAGENTA}{GRASSETTO}[H]{RESET} Ospita Partita in LAN (Server TCP su {ip_lan}:{DEFAULT_LAN_PORT})")
         print(f"  {MAGENTA}{GRASSETTO}[J]{RESET} Unisciti a Partita in LAN (Client TCP verso Host)")
         print(f"  {GIALLO}{GRASSETTO}[I]{RESET} Modalità di Gioco (Attiva: {mod_badge_menu})")
-        print(f"  {CIANO}{GRASSETTO}[M]{RESET} Seleziona Modello AI (Attivo: {MODELLO})")
-        print(f"  {GIALLO}{GRASSETTO}[K]{RESET} Gestione Chiave API Gemini (Attiva: {maschera_chiave(API_KEY_ATTIVA)})")
+        racc_badge = f"{VERDE}ATTIVO{RESET}" if RACCONTO_PROGRESSIVO else f"{DIM}DISATTIVO{RESET}"
+        print(f"  {MAGENTA}{GRASSETTO}[R]{RESET} Racconto Progressivo (Attivo: {racc_badge})")
+        print(f"  {CIANO}{GRASSETTO}[M]{RESET} Seleziona Modello AI ({info_provider_attivo()['label']} - Attivo: {MODELLO})")
+        print(f"  {GIALLO}{GRASSETTO}[K]{RESET} Gestione Chiave API {info_provider_attivo()['label']} (Attiva: {maschera_chiave(API_KEY_ATTIVA)})")
+        print(f"  {MAGENTA}{GRASSETTO}[Z]{RESET} Configura Sorgente AI (provider, chiave, modello, base URL - Attivo: {provider_attivo()})")
         print(f"  {GIALLO}{GRASSETTO}[E]{RESET} Elimina un'avventura salvata")
         print(f"  {ROSSO}{GRASSETTO}[Q]{RESET} Chiudi ed esci dal programma\n")
+        if ai_providers.richiede_chiave(provider_attivo()) and not API_KEY_ATTIVA:
+            print(f"  {GIALLO}⚠️ Nessuna chiave API per {info_provider_attivo()['label']}: premi {MAGENTA}{GRASSETTO}[Z]{RESET}{GIALLO} per configurare la sorgente AI prima di iniziare.{RESET}")
+        elif provider_attivo() == "custom" and not ai_providers.normalizza_base_url(CONFIG_AI.get("base_url", ""), "custom"):
+            print(f"  {GIALLO}⚠️ Base URL custom non impostata: premi {MAGENTA}{GRASSETTO}[Z]{RESET}{GIALLO} (opzione 4) per configurarla.{RESET}")
 
         scelta = input(f"{VERDE}{GRASSETTO}Scelta > {RESET}").strip().lower()
         if scelta == "q":
             return None, "exit"
         elif scelta == "n":
+            # Controllo PRIMA di creare l'avventura: senza chiave/base URL
+            # si resta nel menu (con rimando a [Z]/[K]), niente avventure
+            # create e subito abbandonate.
+            if not _avvisa_e_controlla_config_ai():
+                time.sleep(1.2)
+                continue
             adv = crea_nuova_avventura(db, avventure, personaggi)
             if adv:
                 return adv, "local"
@@ -2177,9 +2612,21 @@ def menu_principale(db: DnDDatabase, avventure: dict, personaggi: dict):
             input(f"\n{DIM}Premi Invio per tornare al Menu Principale...{RESET}")
             continue
         elif scelta == "h":
+            if not _avvisa_e_controlla_config_ai():
+                time.sleep(1.2)
+                continue
             return None, "host_lan"
         elif scelta == "j":
             return None, "join_lan"
+        elif scelta == "r":
+            RACCONTO_PROGRESSIVO = not RACCONTO_PROGRESSIVO
+            stato_r = f"{VERDE}ATTIVO{RESET}" if RACCONTO_PROGRESSIVO else f"{ROSSO}DISATTIVO{RESET}"
+            print(f"\n{MAGENTA}📖 Racconto Progressivo impostato su: {GRASSETTO}{stato_r}{RESET}")
+            if RACCONTO_PROGRESSIVO:
+                print(f"{CIANO}Il DM scriverà capitoli di romanzo ogni {RACCONTO_INTERVALLO_TURNI} turni, dopo i riposi lunghi e ai passaggi di livello.{RESET}")
+                print(f"{DIM}Si applica alle nuove avventure e a quelle senza un'impostazione propria; in sessione usa /racconto.{RESET}")
+            time.sleep(1.2)
+            continue
         elif scelta == "i":
             print(f"\n{CIANO}{GRASSETTO}=== SELEZIONE MODALITÀ DI GIOCO ==={RESET}")
             print(f"  {VERDE}[1] Interattiva (Dadi Reali & Chiamata DM){RESET} - {DIM}CONSIGLIATA{RESET}")
@@ -2202,36 +2649,30 @@ def menu_principale(db: DnDDatabase, avventure: dict, personaggi: dict):
             time.sleep(1)
             continue
         elif scelta == "m":
-            print(f"\n{CIANO}{GRASSETTO}=== SELEZIONE MODELLO GEMINI ==={RESET}")
-            for i, m in enumerate(MODELLI_FALLBACK, 1):
-                attivo = f" {VERDE}(ATTIVO){RESET}" if m == MODELLO else ""
-                print(f"  [{i}] {m}{attivo}")
-            scelta_m = input(f"\n{VERDE}Scegli modello [1-{len(MODELLI_FALLBACK)}] o premi Invio per lasciare invariato: {RESET}").strip()
-            if scelta_m.isdigit() and 1 <= int(scelta_m) <= len(MODELLI_FALLBACK):
-                MODELLO = MODELLI_FALLBACK[int(scelta_m) - 1]
-                print(f"{VERDE}Modello AI impostato su: {GRASSETTO}{MODELLO}{RESET}")
-                time.sleep(1)
+            _scegli_modello_ai()
             continue
         elif scelta == "k":
-            print(f"\n{CIANO}{GRASSETTO}=== GESTIONE CHIAVE API GOOGLE GEMINI ==={RESET}")
+            info_k = info_provider_attivo()
+            print(f"\n{CIANO}{GRASSETTO}=== GESTIONE CHIAVE API {info_k['label'].upper()} ==={RESET}")
             print(f"Chiave attualmente attiva: {maschera_chiave(API_KEY_ATTIVA)}")
-            print(f"File memorizzazione su disco: {KEY_FILE} ({'PRESENTE' if os.path.exists(KEY_FILE) else 'NON PRESENTE'})")
+            print(f"File memorizzazione su disco: {ai_providers.CONFIG_FILE} ({'PRESENTE' if os.path.exists(ai_providers.CONFIG_FILE) else 'NON PRESENTE'})" + (f" | Legacy: {KEY_FILE} ({'PRESENTE' if os.path.exists(KEY_FILE) else 'NON PRESENTE'})" if provider_attivo() == "gemini" else ""))
             print(f"\n  {VERDE}[1]{RESET} Inserisci / Modifica Chiave API")
-            print(f"  {ROSSO}[2]{RESET} Rimuovi chiave salvata da disco ({KEY_FILE})")
+            print(f"  {ROSSO}[2]{RESET} Rimuovi chiave salvata del provider attivo")
             print(f"  {DIM}[0]{RESET} Torna al Menu Principale")
             sk = input(f"\n{VERDE}Scelta > {RESET}").strip()
             if sk == "1":
                 nuova_k = richiedi_api_key_interattiva(forza_richiesta=True)
+                sincronizza_stato_ai()
                 if nuova_k:
-                    API_KEY_ATTIVA = nuova_k
                     print(f"\n{VERDE}✓ Chiave API aggiornata con successo!{RESET}")
                     time.sleep(1)
             elif sk == "2":
-                if elimina_api_key_salvata():
-                    print(f"\n{GIALLO}✓ File {KEY_FILE} rimosso con successo.{RESET}")
-                else:
-                    print(f"\n{GIALLO}Nessun file {KEY_FILE} da rimuovere.{RESET}")
+                rimuovi_chiave_provider()
+                print(f"\n{GIALLO}✓ Chiave rimossa per {info_k['label']}.{RESET}")
                 time.sleep(1)
+            continue
+        elif scelta == "z":
+            menu_configura_ai()
             continue
         elif scelta == "e":
             if not lista_adv:
@@ -2253,6 +2694,9 @@ def menu_principale(db: DnDDatabase, avventure: dict, personaggi: dict):
             try:
                 idx = int(scelta) - 1
                 if 0 <= idx < len(lista_adv):
+                    if not _avvisa_e_controlla_config_ai():
+                        time.sleep(1.2)
+                        continue
                     return lista_adv[idx], "local"
             except ValueError:
                 pass
@@ -2355,6 +2799,7 @@ def gestisci_comando_livello(db: DnDDatabase, eroi_party: list, avventura: dict)
     mostra_scheda(eroe)
     avanzamenti = verifica_passaggio_livello(eroe)
     if avanzamenti:
+        segna_evento_racconto(avventura, "passaggio di livello")
         msg = f"{eroe['nome']} e salito al Livello {eroe['livello']} ({eroe['fascia_becmi']})! Ora ha {eroe['pf_max']} PF max, {eroe['attacco']}."
         risp = f"Congratulazioni! Ho registrato il passaggio di {eroe['nome']} al Livello {eroe['livello']}.\n\nCosa fate?"
         avventura["storia"].append({"role": "user", "parts": [{"text": msg}]})
@@ -2387,6 +2832,7 @@ def gestisci_comando_livello(db: DnDDatabase, eroi_party: list, avventura: dict)
             sincronizza_statistiche_becmi(eroe)
             db.salva_personaggio(eroe)
             suona("levelup")
+            segna_evento_racconto(avventura, "passaggio di livello")
             print(f"{VERDE}Livello di {eroe['nome']} aumentato a {eroe['livello']} ({eroe['fascia_becmi']})!{RESET}")
             time.sleep(1.2)
     elif scelta == "2" and not eroe.get("immortale"):
@@ -2398,6 +2844,7 @@ def gestisci_comando_livello(db: DnDDatabase, eroi_party: list, avventura: dict)
         sincronizza_statistiche_becmi(eroe)
         db.salva_personaggio(eroe)
         suona("levelup")
+        segna_evento_racconto(avventura, "ascesa immortale")
         print(f"{MAGENTA}{GRASSETTO}ASCENSIONE COMPLETATA! {eroe['nome']} e ora un Immortale Iniziato (Liv. 1)!{RESET}")
         msg_u = f"{eroe['nome']} ha completato la Quest per l'Immortalita ed e asceso al Rango Immortale (Iniziato, Livello Immortale 1)!"
         msg_m = f"I cieli si squarciano mentre {eroe['nome']} abbandona la condizione mortale per entrare nella Sfera degli Immortali!\n\nCosa fate?"
@@ -3277,7 +3724,7 @@ def aggiorna_manuale_comandi_pdf(forza: bool = False, silenzioso: bool = False) 
     p2.text(45, 491, "/livello (o /levelup)   : Verifica i PE e gestisce il passaggio di livello automatico (PF, tiro dadi vita e nuovi privilegi).", "F2", 8.5, (0.54, 0, 0))
     p2.text(45, 477, "/emporio (o /negozio)   : Accede al mercato della Scatola Rossa: compra armi, armature, torce, pozioni e gregari con le MO.", "F2", 8.5, (0.54, 0, 0))
     p2.text(45, 463, "/aggiorna               : Modifica manuale avanzata delle statistiche, aggiunta rapida monete o equipaggiamento speciale.", "F2", 8.5, (0.54, 0, 0))
-    p2.text(45, 449, "/esporta                : Esporta la cronaca completa dell'avventura in un file Markdown formattato (cartella cronache/).", "F2", 8.5, (0.54, 0, 0))
+    p2.text(45, 449, "/esporta                : Cronaca Markdown, mappa tattica, scheda PDF o il Racconto Progressivo (/esporta racconto).", "F2", 8.5, (0.54, 0, 0))
 
     # Sezione 6: Mappe Vettoriali A4 & Cartografia
     p2.rect(35, 290, 525, 135, fill=(0.98, 0.98, 0.97), stroke=(0.54, 0.0, 0.0), line_width=1.0)
@@ -3299,7 +3746,7 @@ def aggiorna_manuale_comandi_pdf(forza: bool = False, silenzioso: bool = False) 
 
     p2.text(45, 242, "/suoni                  : Attiva o disattiva gli effetti sonori retro chiptune 8-bit sintetizzati in Python puro.", "F2", 8.5, (0.54, 0, 0))
     p2.text(45, 228, "/suoni test             : Riproduce tutti gli 8 effetti sonori (dado, critico, fallimento, danno, tesoro, levelup, intro, magia).", "F1", 8, (0.3, 0.3, 0.3))
-    p2.text(45, 214, "/modello (o /ai)        : Visualizza il modello Gemini attivo e la catena di fallback automatica (default: gemini-3.8-flash).", "F2", 8.5, (0.54, 0, 0))
+    p2.text(45, 214, "/modello (o /ai): modello AI attivo; /provider <nome>: sorgente AI (menu [Z]). /racconto: romanzo progressivo.", "F2", 8.5, (0.54, 0, 0))
     p2.text(45, 200, "/sql (o /db)            : Mostra le statistiche e lo stato del database relazionale SQLite dnd_becmi.db.", "F2", 8.5, (0.54, 0, 0))
     p2.text(45, 186, "/help (o /aiuto)        : Mostra la guida sintetica direttamente nel terminale di gioco.", "F2", 8.5, (0.54, 0, 0))
     p2.text(45, 172, "/help pdf (o /comandi pdf): Rigenera e apre questo Manuale dei Comandi in formato PDF A4 aggiornato.", "F2", 8.5, (0.54, 0, 0))
@@ -3964,6 +4411,7 @@ def gestisci_comando_riposo(db, eroi_party: list, avventura: dict):
         print(f"{CIANO}Tutti gli slot incantesimi sono stati completamente ripristinati!{RESET}")
         if consumate_raz:
             print(f"{DIM}Consumate {consumate_raz} razioni di cibo per il sostentamento del party.{RESET}")
+        segna_evento_racconto(avventura, "dopo il riposo lungo")
 
         if avventura.get("stato_dungeon", {}).get("luce_ambientale", False):
             extra_notte = "\n[Il riposo trascorre tranquillo e protetto nella sicurezza della locanda/città.]"
@@ -4212,7 +4660,7 @@ def avvia_host_lan(db: DnDDatabase, avventure: dict, personaggi: dict, api_key: 
         testo_dm = chiama_gemini(avventura["storia"], api_key, costruisci_system_prompt(eroi_party, avventura), desc_attesa="sta generando la scena iniziale LAN")
         avventura["storia"].append({"role": "model", "parts": [{"text": testo_dm}]})
         db.aggiungi_messaggio(avventura["id"], "model", testo_dm)
-        aggiorna_party_da_riquadro(eroi_party, testo_dm)
+        aggiorna_party_da_riquadro(eroi_party, testo_dm, avventura)
         for e in eroi_party:
             db.salva_personaggio(e)
 
@@ -4265,7 +4713,7 @@ def avvia_host_lan(db: DnDDatabase, avventure: dict, personaggi: dict, api_key: 
             testo_dm = chiama_gemini(avventura["storia"], api_key, costruisci_system_prompt(eroi_party, avventura), desc_attesa="sta risolvendo il round LAN")
             avventura["storia"].append({"role": "model", "parts": [{"text": testo_dm}]})
             db.aggiungi_messaggio(avventura["id"], "model", testo_dm)
-            aggiorna_party_da_riquadro(eroi_party, testo_dm)
+            aggiorna_party_da_riquadro(eroi_party, testo_dm, avventura)
             st_d = avventura.setdefault("stato_dungeon", {})
             luce_amb, amb_nome, manuale = rileva_ambiente_e_luce(testo_dm, testo_inviato, st_d)
             st_d["luce_ambientale"] = luce_amb
@@ -4360,7 +4808,7 @@ def avvia_client_lan(host_ip_predefinito=""):
 
 
 def esegui_sessione(db: DnDDatabase, avventura: dict, personaggi: dict, api_key: str):
-    global SUONI_ATTIVI, AUTODADI_ATTIVI, MODELLO, MODALITA_GIOCO
+    global SUONI_ATTIVI, AUTODADI_ATTIVI, MODELLO, MODALITA_GIOCO, RACCONTO_PROGRESSIVO
     party_nomi = avventura.get("party") or [avventura.get("eroe", "Valen di Corvobianco")]
     eroi_party = []
     for nome_e in party_nomi:
@@ -4414,7 +4862,7 @@ def esegui_sessione(db: DnDDatabase, avventura: dict, personaggi: dict, api_key:
             avventura["storia"].append({"role": "model", "parts": [{"text": testo_dm}]})
             avventura["data"] = datetime.now().strftime("%d/%m/%Y %H:%M")
             db.aggiungi_messaggio(avventura["id"], "model", testo_dm)
-            aggiorna_party_da_riquadro(eroi_party, testo_dm)
+            aggiorna_party_da_riquadro(eroi_party, testo_dm, avventura)
             st_d = avventura.setdefault("stato_dungeon", {})
             luce_amb, amb_nome, manuale = rileva_ambiente_e_luce(testo_dm, prompt_init if 'prompt_init' in locals() else '', st_d)
             st_d["luce_ambientale"] = luce_amb
@@ -4578,21 +5026,43 @@ def esegui_sessione(db: DnDDatabase, avventura: dict, personaggi: dict, api_key:
             print(f"Avventure: {st['avventure']} | Messaggi cronologia: {st['messaggi']} | Note diario: {st['note']}")
             continue
 
+        if cmd in ["/provider", "/fornitore"] or cmd.startswith("/provider ") or cmd.startswith("/fornitore "):
+            parti = azione.split(maxsplit=1)
+            if len(parti) > 1 and parti[1].strip():
+                if imposta_provider_ai(parti[1].strip()):
+                    api_key = API_KEY_ATTIVA  # snapshot di sessione riallineato al nuovo provider
+                    print(f"\n{VERDE}Provider AI impostato su: {GRASSETTO}{info_provider_attivo()['label']}{RESET} (modello: {MODELLO}, chiave: {maschera_chiave(API_KEY_ATTIVA)})")
+                else:
+                    print(f"\n{GIALLO}Provider '{parti[1].strip()}' non valido.{RESET}")
+                    print(f"Provider disponibili: {', '.join(ai_providers.PROVIDERS.keys())}")
+            else:
+                print(f"\n{CIANO}{GRASSETTO}=== STATO PROVIDER AI ==={RESET}")
+                print(f"Provider attualmente attivo: {VERDE}{GRASSETTO}{info_provider_attivo()['label']} ({provider_attivo()}){RESET}")
+                print(f"Modello: {MODELLO} | Chiave: {maschera_chiave(API_KEY_ATTIVA)}")
+                print(f"Provider disponibili: {DIM}{', '.join(ai_providers.PROVIDERS.keys())}{RESET}")
+                print(f"{DIM}Per cambiare usa: /provider <nome> (es. /provider deepseek) o il menu [Z] dal Menu Principale.{RESET}")
+            continue
+
         if cmd in ["/modello", "/ai", "/model"] or cmd.startswith("/modello ") or cmd.startswith("/ai "):
             parti = azione.split(maxsplit=1)
             if len(parti) > 1:
                 nuovo_mod = parti[1].strip()
-                if nuovo_mod in MODELLI_FALLBACK:
+                if nuovo_mod:
                     MODELLO = nuovo_mod
-                    print(f"\n{VERDE}Modello AI impostato su: {GRASSETTO}{MODELLO}{RESET}")
+                    CONFIG_AI["model"] = nuovo_mod
+                    salva_stato_ai()
+                    print(f"\n{VERDE}Modello AI impostato su: {GRASSETTO}{MODELLO}{RESET} ({provider_attivo()})")
                 else:
-                    print(f"\n{GIALLO}Modello '{nuovo_mod}' non valido.{RESET}")
-                    print(f"Modelli disponibili: {', '.join(MODELLI_FALLBACK)}")
+                    print(f"\n{GIALLO}Modello vuoto: nessuna modifica.{RESET}")
             else:
                 print(f"\n{CIANO}{GRASSETTO}=== STATO MODELLO AI ==={RESET}")
+                print(f"Provider: {VERDE}{GRASSETTO}{info_provider_attivo()['label']} ({provider_attivo()}){RESET}")
                 print(f"Modello attualmente attivo: {VERDE}{GRASSETTO}{MODELLO}{RESET}")
-                print(f"Catena di fallback: {DIM}{' -> '.join(MODELLI_FALLBACK)}{RESET}")
-                print(f"{DIM}Per cambiare modello usa: /modello <nome> (es. /modello gemini-3.8-flash){RESET}")
+                if provider_attivo() == "gemini":
+                    print(f"Catena di fallback: {DIM}{' -> '.join(MODELLI_FALLBACK)}{RESET}")
+                else:
+                    print(f"Modelli suggeriti: {DIM}{', '.join(ai_providers.modelli_provider(provider_attivo())) or '(liberi)'}{RESET}")
+                print(f"{DIM}Per cambiare modello usa: /modello <nome>; per il provider: /provider <nome> oppure [Z] dal Menu Principale.{RESET}")
             continue
 
         if cmd in ["/inventario", "/zaino", "/equip", "inventario", "zaino"] or cmd.startswith("/inventario ") or cmd.startswith("/zaino ") or cmd.startswith("/equip "):
@@ -4738,10 +5208,23 @@ def esegui_sessione(db: DnDDatabase, avventura: dict, personaggi: dict, api_key:
             gestisci_comando_modalita(db, avventura, sub_arg)
             continue
 
+        if cmd in ["/racconto", "/romanzo"] or cmd.startswith("/racconto ") or cmd.startswith("/romanzo "):
+            sub_r = azione.split(maxsplit=1)[1].strip().lower() if " " in azione else ""
+            if sub_r in ["scrivi", "genera", "forza", "nuovo", "capitolo"]:
+                gestisci_comando_racconto(db, eroi_party, avventura, azione, api_key)
+            else:
+                pulisci_schermo(avventura, eroi_party)
+                gestisci_comando_racconto(db, eroi_party, avventura, azione, api_key)
+                print(f"\n{DIM}--- Situazione attuale ---{RESET}\n")
+                mostra_ultimo_turno_con_dadi(avventura)
+            continue
+
         if cmd in ["/esporta", "/export", "/salva_cronaca"] or cmd.startswith("/esporta ") or cmd.startswith("/export "):
             pulisci_schermo(avventura, eroi_party)
             subcmd = azione.split(maxsplit=1)[1].strip().lower() if " " in azione else ""
-            if subcmd in ["mappa", "mappapdf"]:
+            if subcmd in ["racconto", "romanzo"]:
+                esporta_racconto_markdown(avventura)
+            elif subcmd in ["mappa", "mappapdf"]:
                 esporta_mappa_pdf_a4(avventura, eroi_party, api_key=api_key)
             elif subcmd in ["scheda", "schede", "schedapdf"]:
                 for e in eroi_party:
@@ -4869,13 +5352,20 @@ def esegui_sessione(db: DnDDatabase, avventura: dict, personaggi: dict, api_key:
         db.aggiungi_messaggio(avventura["id"], "user", testo_inviato)
 
         print(f"\n{testo_mostrato}")
+        motivo_racconto = prossimo_motivo_racconto(avventura, turno_attuale)
+        capitolo_generato = None
         try:
             pdf_attivo = avventura.get('modulo_pdf') if not avventura.get('modulo_testo') else None
-            testo_dm = chiama_gemini(avventura["storia"], api_key, costruisci_system_prompt(eroi_party, avventura), pdf_path=pdf_attivo, desc_attesa="sta valutando la scena e tirando i dadi")
+            sistema_dm = costruisci_system_prompt(eroi_party, avventura, racconto_motivo=motivo_racconto)
+            testo_dm = chiama_gemini(avventura["storia"], api_key, sistema_dm, pdf_path=pdf_attivo, desc_attesa="sta valutando la scena e tirando i dadi")
+            if motivo_racconto:
+                testo_dm, capitolo_testo = estrai_blocco_racconto(testo_dm)
+                if capitolo_testo:
+                    capitolo_generato = aggiungi_capitolo_racconto(avventura, capitolo_testo, motivo=motivo_racconto, turno=turno_attuale)
             avventura["storia"].append({"role": "model", "parts": [{"text": testo_dm}]})
             avventura["data"] = datetime.now().strftime("%d/%m/%Y %H:%M")
             db.aggiungi_messaggio(avventura["id"], "model", testo_dm)
-            aggiorna_party_da_riquadro(eroi_party, testo_dm)
+            aggiorna_party_da_riquadro(eroi_party, testo_dm, avventura)
             st_d = avventura.setdefault("stato_dungeon", {})
             luce_amb, amb_nome, manuale = rileva_ambiente_e_luce(testo_dm, testo_inviato, st_d)
             st_d["luce_ambientale"] = luce_amb
@@ -4894,7 +5384,12 @@ def esegui_sessione(db: DnDDatabase, avventura: dict, personaggi: dict, api_key:
             except Exception:
                 pass
             formatta_risposta(testo_dm, animato=True)
+            if capitolo_generato:
+                n_cap = len(capitoli_racconto(avventura))
+                print(f"\n{MAGENTA}{GRASSETTO}📖 Nuovo capitolo del Racconto Progressivo (Cap. {n_cap}, {motivo_racconto}) aggiunto!{RESET} {DIM}Usa /racconto per leggerlo.{RESET}")
         except (Exception, KeyboardInterrupt) as e:
+            if motivo_racconto and not capitolo_generato and not str(motivo_racconto).startswith("turno "):
+                segna_evento_racconto(avventura, motivo_racconto)
             if isinstance(e, KeyboardInterrupt):
                 print(f"\n{GIALLO}Azione interrotta dall'utente (Ctrl+C).{RESET}")
             else:
@@ -4904,25 +5399,87 @@ def esegui_sessione(db: DnDDatabase, avventura: dict, personaggi: dict, api_key:
                 db.rimuovi_ultimo_messaggio(avventura["id"])
 
 
+def analizza_argomenti_ai(argv):
+    """Unica compatibilita' CLI rimasta: la chiave posizionale storica.
+
+    La configurazione della sorgente AI (provider, chiave, modello,
+    base URL) avviene SOLO dentro l'applicativo, con il menu [Z] del
+    Menu Principale: i vecchi flag --provider/--model/--base-url/
+    --api-key vengono ignorati (con avviso) per non confondere.
+    """
+    cli = {}
+    flag_rimossi = {"--provider", "--model", "--modello", "--base-url", "--api-key", "--chiave"}
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-h", "--help"):
+            cli["_help"] = True
+            return cli
+        if arg == "--join":
+            i += 2  # gestito prima di questa funzione in main()
+            continue
+        nome = arg.partition("=")[0]
+        if nome in flag_rimossi:
+            cli["_flag_rimossi"] = True
+            if "=" not in arg:
+                i += 1  # salta anche il valore del flag rimosso
+        elif arg.startswith("--"):
+            pass  # flag sconosciuto: ignorato
+        elif "api_key" not in cli:
+            # Sintassi storica: python3 dnd_fork.py CHIAVE_API (Gemini).
+            cli["api_key"] = arg.strip()
+            cli["provider"] = "gemini"
+        i += 1
+    return cli
+
+
+def stampa_uso_ai():
+    print("Uso: python3 dnd_fork.py [CHIAVE_API_GEMINI]   (chiave posizionale storica, facoltativa)")
+    print("La sorgente AI si configura DENTRO l'applicativo, dal Menu Principale con il tasto [Z]:")
+    print(f"  provider ({', '.join(ai_providers.PROVIDERS.keys())}), chiave API, modello e base URL,")
+    print(f"  salvati in {ai_providers.CONFIG_FILE}. All'avvio si entra subito nel menu,")
+    print("  anche senza chiave: viene richiesta solo quando avvii un'avventura (menu [K]/[Z]).")
+
+
+def _avvisa_e_controlla_config_ai() -> bool:
+    """True se si puo' partire; altrimenti spiega nel menu cosa impostare con [Z]."""
+    info = info_provider_attivo()
+    if ai_providers.richiede_chiave(provider_attivo()) and not API_KEY_ATTIVA:
+        print(f"\n{GIALLO}⚠️ Chiave API {info['label']} non impostata.{RESET}")
+        if info.get("key_url"):
+            print(f"{DIM}Puoi ottenerla su: {info['key_url']}{RESET}")
+        print(f"{DIM}Impostala dal Menu Principale con [K] (chiave) o [Z] (sorgente AI completa).{RESET}")
+        return False
+    if provider_attivo() == "custom" and not ai_providers.normalizza_base_url(CONFIG_AI.get("base_url", ""), "custom"):
+        print(f"\n{GIALLO}⚠️ Base URL del provider custom non impostata.{RESET}")
+        print(f"{DIM}Impostala dal Menu Principale con [Z] (opzione 4).{RESET}")
+        return False
+    return True
+
+
 def main():
-    global API_KEY_ATTIVA
+    global API_KEY_ATTIVA, CONFIG_AI
     if "--join" in sys.argv:
         idx = sys.argv.index("--join")
         ip_target = sys.argv[idx + 1] if len(sys.argv) > idx + 1 else ""
         avvia_client_lan(ip_target)
         return
 
-    # 1. Se passata come argomento CLI (es. python3 dnd_fork.py AIzaSy...)
-    if len(sys.argv) > 1 and not sys.argv[1].startswith("--"):
-        API_KEY_ATTIVA = sys.argv[1].strip()
-    else:
-        # 2. Richiesta o caricamento interattivo all'avvio
-        API_KEY_ATTIVA = richiedi_api_key_interattiva(forza_richiesta=False)
-
-    if not API_KEY_ATTIVA:
-        print(f"\n{ROSSO}Avvio annullato: nessuna chiave API fornita.{RESET}")
-        print(f"{DIM}Per ottenere una chiave gratuita visita: https://aistudio.google.com/app/apikey{RESET}")
+    cli_ai = analizza_argomenti_ai(sys.argv)
+    if cli_ai.get("_help"):
+        stampa_uso_ai()
         return
+
+    if cli_ai.get("_flag_rimossi"):
+        print(f"{GIALLO}Nota: i flag --provider/--model/--base-url/--api-key non servono piu':")
+        print(f"la sorgente AI si configura dentro l'applicativo con il tasto [Z].{RESET}")
+
+    # Configurazione salvata dal menu [Z] > ambiente (fallback) > legacy
+    # .gemini_api_key; la chiave posizionale storica, se data, e' un
+    # override esplicito per questa sessione. Nessun prompt bloccante:
+    # si entra subito nel Menu Principale, anche senza chiave.
+    CONFIG_AI = ai_providers.risolvi_config(cli_ai)
+    sincronizza_stato_ai()
 
     api_key = API_KEY_ATTIVA
     db = DnDDatabase(DB_FILE)
@@ -4933,13 +5490,13 @@ def main():
 
         while True:
             avventura_scelta, modo = menu_principale(db, avventure, personaggi)
+            sincronizza_stato_ai()
             api_key = API_KEY_ATTIVA
             if modo == "exit":
                 print(f"\n{GIALLO}Arrivederci, avventuriero! Tutti i progressi sono salvati in {DB_FILE}.{RESET}")
                 break
             elif modo == "host_lan":
-                if not api_key:
-                    print(f"{ROSSO}Per ospitare una partita LAN serve la chiave API Gemini! Usa il menu [K].{RESET}")
+                if not _avvisa_e_controlla_config_ai():
                     time.sleep(1.5)
                     continue
                 avvia_host_lan(db, avventure, personaggi, api_key)
@@ -4948,8 +5505,7 @@ def main():
             elif modo == "join_lan":
                 avvia_client_lan()
             elif avventura_scelta:
-                if not api_key:
-                    print(f"{ROSSO}Chiave API Gemini mancante! Usa il menu [K] per impostarla.{RESET}")
+                if not _avvisa_e_controlla_config_ai():
                     time.sleep(1.5)
                     continue
                 esito = esegui_sessione(db, avventura_scelta, personaggi, api_key)
